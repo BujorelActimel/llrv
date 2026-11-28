@@ -7,7 +7,9 @@ package rv64
 //         | incoming stack    |    arguments 9 and up, in the caller's
 //         | arguments         |    outgoing area: F + 0, F + 8, ...
 //   high  +-------------------+ <- sp at entry (16-byte aligned)
-//         | saved ra          |    F-8, if the function makes a call
+//         | va save area      |    variadic functions: a<n>-a7, so the
+//         |                   |    variadic arguments are contiguous
+//         | saved ra          |    if the function makes a call
 //         | frame objects     |    allocas, spill slots
 //         | outgoing args     |    0(sp) up, largest stack_bytes of any call
 //   low   +-------------------+ <- sp after the prologue
@@ -40,11 +42,13 @@ lower_frame :: proc(f: ^MFunction) {
 		obj.offset = i64(off)
 		off += obj.size
 	}
+	ra_off: i64 = -1
 	if has_call {
 		off = (off + 7) & ~u64(7)
-		off += 8 // ra
+		ra_off = i64(off)
+		off += 8
 	}
-	size := (off + 15) & ~u64(15)
+	size := (off + u64(f.va_save_bytes) + 15) & ~u64(15)
 	f_size := i64(size)
 	for &obj in f.frame {
 		if obj.incoming {
@@ -59,7 +63,7 @@ lower_frame :: proc(f: ^MFunction) {
 		if b == 0 && f_size > 0 {
 			adjust_sp(&out, -f_size)
 			if has_call {
-				sp_access(&out, mk_store(.Sd, RA, SP, f_size - 8))
+				sp_access(&out, mk_store(.Sd, RA, SP, ra_off))
 			}
 		}
 		for inst in block_insts(f, b) {
@@ -71,7 +75,7 @@ lower_frame :: proc(f: ^MFunction) {
 			}
 			if n.pseudo == .Ret && f_size > 0 {
 				if has_call {
-					sp_access(&out, mk_i(.Ld, RA, SP, f_size - 8))
+					sp_access(&out, mk_i(.Ld, RA, SP, ra_off))
 				}
 				adjust_sp(&out, f_size)
 			}

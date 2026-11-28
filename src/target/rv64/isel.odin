@@ -28,6 +28,37 @@ Isel :: struct {
 	block:   []u32, // IR block id -> MIR block
 	args:    []Reg, // per parameter
 	edges:   [dynamic]Edge, // split critical edges, filled after the IR blocks
+	va_first: u32, // variadic functions: frame object of the first unnamed argument
+	// [2 x i64] values (SQLite's Token, passed by value) live in two vregs:
+	// the low half in vreg_of / args, the high half here.
+	hi_of:   []Reg,
+	args_hi: []Reg,
+}
+
+// The only first-class aggregate in the census: [2 x i64], a 16-byte struct
+// coerced by clang for passing by value.
+is_pair :: proc(m: ^ir.Module, t: ir.Type_Id) -> bool {
+	ty := m.types[t]
+	return ty.kind == .Array && ty.count == 2 && ty.elem == ir.T_I64
+}
+
+// Argument types with every [2 x i64] expanded to two i64 (each half is
+// classified on its own, which is what the psABI says for a 2*XLEN
+// aggregate: two registers, or the last register and a stack slot). Also
+// returns how many of the expanded entries belong to the first n_fixed.
+expand_pairs :: proc(m: ^ir.Module, types: []ir.Type_Id, n_fixed: int) -> (out: []ir.Type_Id, fixed: int) {
+	list := make([dynamic]ir.Type_Id, 0, len(types) + 2, context.temp_allocator)
+	for t, i in types {
+		if is_pair(m, t) {
+			append(&list, ir.T_I64, ir.T_I64)
+		} else {
+			append(&list, t)
+		}
+		if i == n_fixed - 1 {
+			fixed = len(list)
+		}
+	}
+	return list[:], fixed
 }
 
 // A MIR block created for the edge pred -> succ (IR block ids) of a
@@ -53,13 +84,18 @@ isel_function :: proc(cg: ^Codegen, f: ^ir.Function, id: u32) -> ^MFunction {
 	s := Isel{cg = cg, m = m, f = f, g = g, mf = mf}
 
 	s.vreg_of = make([]Reg, len(f.insts), context.temp_allocator)
+	s.hi_of = make([]Reg, len(f.insts), context.temp_allocator)
 	for &inst, i in f.insts {
 		s.vreg_of[i] = NO_REG
+		s.hi_of[i] = NO_REG
 		if f.nodes[i].block == ir.NO_INDEX {
 			continue // removed
 		}
 		if t := ir.result_type(&inst); t != ir.T_VOID {
 			s.vreg_of[i] = new_vreg(mf, class_of(m, t))
+			if is_pair(m, t) {
+				s.hi_of[i] = new_vreg(mf, .Int)
+			}
 		}
 	}
 	s.block = make([]u32, len(f.blocks), context.temp_allocator)
@@ -139,6 +175,20 @@ use :: proc(s: ^Isel, v: ir.Value) -> Reg {
 			r := new_vreg(s.mf, .Fp)
 			push(s.mf, mk_r1(op, r, t))
 			return r
+		case .Gep:
+			// address constant expression: la with the offset as addend
+			sym, addend := const_address(s.cg, v, s.g.name)
+			r := new_vreg(s.mf, .Int)
+			push(s.mf, mk_la(r, sym, addend))
+			return r
+		case .Ptr_To_Int:
+			r := use(s, ir.const_operands(m, c)[0])
+			w := m.types[c.type].width
+			return r if w == 64 else sign_extend(s, r, w)
+		case .Int_To_Ptr:
+			r := use(s, ir.const_operands(m, c)[0])
+			w := m.types[ir.value_type(m, s.f, ir.const_operands(m, c)[0])].width
+			return r if w == 64 else zero_extend(s, r, w)
 		}
 		isel_fail(s, "unsupported constant operand (%v)", c.kind)
 	case .Global:
@@ -152,6 +202,26 @@ use :: proc(s: ^Isel, v: ir.Value) -> Reg {
 	isel_fail(s, "unsupported operand")
 }
 
+// The two halves of a [2 x i64] value.
+use_pair :: proc(s: ^Isel, v: ir.Value) -> (lo, hi: Reg) {
+	idx := ir.value_index(v)
+	#partial switch ir.value_tag(v) {
+	case .Inst:
+		return s.vreg_of[idx], s.hi_of[idx]
+	case .Arg:
+		return s.args[idx], s.args_hi[idx]
+	case .Const:
+		c := &s.m.consts[idx]
+		if c.kind == .Zero {
+			lo, hi = new_vreg(s.mf, .Int), new_vreg(s.mf, .Int)
+			push(s.mf, mk_li(lo, 0))
+			push(s.mf, mk_li(hi, 0))
+			return
+		}
+	}
+	isel_fail(s, "unsupported [2 x i64] operand")
+}
+
 @(private)
 select_inst :: proc(s: ^Isel, ii: u32, bi: u32) {
 	inst := &s.f.insts[ii]
@@ -160,6 +230,31 @@ select_inst :: proc(s: ^Isel, ii: u32, bi: u32) {
 		select_int_binary(s, ii, inst)
 	case .ICmp:
 		select_icmp(s, ii, inst)
+	case .FAdd, .FSub, .FMul, .FDiv:
+		select_fp_binary(s, ii, inst)
+	case .FRem:
+		select_frem(s, ii, inst)
+	case .FNeg:
+		a := use(s, inst.ops[0])
+		push(s.mf, mk_r(.Fsgnjn_D if inst.type == ir.T_DOUBLE else .Fsgnjn_S, s.vreg_of[ii], a, a))
+	case .FCmp:
+		select_fcmp(s, ii, inst)
+	case .FPExt, .FPTrunc, .FPToSI, .FPToUI, .SIToFP, .UIToFP:
+		select_fp_cast(s, ii, inst)
+	case .Gep:
+		select_gep(s, ii, inst)
+	case .PtrToInt:
+		// keep the low bits of the address, in the representation
+		r := use(s, inst.ops[0])
+		w := s.m.types[inst.type].width
+		push(s.mf, mk_mv(s.vreg_of[ii], r if w == 64 else sign_extend(s, r, w)))
+	case .IntToPtr:
+		// LLVM zero-extends a narrower integer to pointer width
+		r := use(s, inst.ops[0])
+		w := s.m.types[ir.value_type(s.m, s.f, inst.ops[0])].width
+		push(s.mf, mk_mv(s.vreg_of[ii], r if w == 64 else zero_extend(s, r, w)))
+	case .Switch:
+		select_switch(s, inst, bi)
 	case .Select:
 		select_select(s, ii, inst)
 	case .Phi:
@@ -197,6 +292,13 @@ select_ret :: proc(s: ^Isel, inst: ^ir.Inst) {
 	}
 	m := s.m
 	t := ir.value_type(m, s.f, v)
+	if is_pair(m, t) {
+		lo, hi := use_pair(s, v)
+		push(s.mf, mk_mv(A0, lo))
+		push(s.mf, mk_mv(A1, hi))
+		push(s.mf, mk_ret(reg_set_of(A0, A1)))
+		return
+	}
 	r := use(s, v)
 	if ir.is_fp(m, t) {
 		push(s.mf, mk_mv(FA0, r))
@@ -279,6 +381,12 @@ check_ordering :: proc(s: ^Isel, inst: ^ir.Inst) {
 @(private)
 select_load :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
 	check_ordering(s, inst)
+	if is_pair(s.m, inst.type) {
+		p := use(s, inst.ops[0])
+		push(s.mf, mk_i(.Ld, s.vreg_of[ii], p, 0))
+		push(s.mf, mk_i(.Ld, s.hi_of[ii], p, 8))
+		return
+	}
 	op, _ := mem_ops(s, inst.type)
 	push(s.mf, mk_i(op, s.vreg_of[ii], use(s, inst.ops[0]), 0))
 }
@@ -286,6 +394,13 @@ select_load :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
 @(private)
 select_store :: proc(s: ^Isel, inst: ^ir.Inst) {
 	check_ordering(s, inst)
+	if is_pair(s.m, ir.value_type(s.m, s.f, inst.ops[0])) {
+		lo, hi := use_pair(s, inst.ops[0])
+		p := use(s, inst.ops[1])
+		push(s.mf, mk_store(.Sd, lo, p, 0))
+		push(s.mf, mk_store(.Sd, hi, p, 8))
+		return
+	}
 	_, op := mem_ops(s, ir.value_type(s.m, s.f, inst.ops[0]))
 	value := use(s, inst.ops[0])
 	push(s.mf, mk_store(op, value, use(s, inst.ops[1]), 0))
@@ -363,30 +478,72 @@ copy_params :: proc(s: ^Isel) {
 	m := s.m
 	params := ir.type_members(m, s.g.type)
 	s.args = make([]Reg, len(params), context.temp_allocator)
-	locs, _ := classify_args(m, params, len(params))
+	s.args_hi = make([]Reg, len(params), context.temp_allocator)
+	flat, _ := expand_pairs(m, params, len(params))
+	locs, named_stack := classify_args(m, flat, len(flat))
+	if m.types[s.g.type].vararg {
+		// Save the argument registers not used by named parameters at the
+		// top of the frame, directly below the caller's stack arguments, so
+		// all variadic arguments are contiguous. va_list is a pointer into
+		// that sequence.
+		n_int := 0
+		for l in locs {
+			if l.kind == .Int_Reg {
+				n_int += 1
+			}
+		}
+		s.mf.va_save_bytes = i64(8 * (8 - n_int))
+		for k in n_int ..< 8 {
+			obj := new_incoming_object(s.mf, -i64(8 * (8 - k)))
+			push(s.mf, mk_frame(mk_store(.Sd, ARG_INT[k], NO_REG, 0), obj))
+			if k == n_int {
+				s.va_first = obj
+			}
+		}
+		if n_int == 8 {
+			s.va_first = new_incoming_object(s.mf, named_stack)
+		}
+	}
+	k := 0 // index into flat / locs
 	for t, i in params {
 		attrs := m.param_attrs[s.g.param_attrs + u32(i)] if len(m.param_attrs) > int(s.g.param_attrs) + i else ir.Param_Attrs{}
-		fp := ir.is_fp(m, t)
-		r := new_vreg(s.mf, class_of(m, t))
-		switch locs[i].kind {
-		case .Fp_Reg:
-			push(s.mf, mk_mv(r, locs[i].reg))
-		case .Int_Reg:
-			if fp {
-				push(s.mf, mk_r1(.Fmv_D_X if t == ir.T_DOUBLE else .Fmv_W_X, r, locs[i].reg))
-			} else {
-				push(s.mf, mk_mv(r, locs[i].reg))
-			}
-		case .Stack:
-			obj := new_incoming_object(s.mf, locs[i].off)
-			op := Op.Ld
-			if fp {
-				op = .Fld if t == ir.T_DOUBLE else .Flw
-			}
-			push(s.mf, mk_frame(mk_i(op, r, NO_REG, 0), obj))
+		if is_pair(m, t) {
+			s.args[i] = receive_arg(s, ir.T_I64, locs[k])
+			s.args_hi[i] = receive_arg(s, ir.T_I64, locs[k + 1])
+			k += 2
+			continue
 		}
-		s.args[i] = r if fp else normalize(s, r, t, attrs)
+		r := receive_arg(s, t, locs[k])
+		k += 1
+		s.args[i] = r if ir.is_fp(m, t) else normalize(s, r, t, attrs)
+		s.args_hi[i] = NO_REG
 	}
+}
+
+// One incoming argument of type t from its location into a new vreg.
+@(private)
+receive_arg :: proc(s: ^Isel, t: ir.Type_Id, loc: Arg_Loc) -> Reg {
+	m := s.m
+	fp := ir.is_fp(m, t)
+	r := new_vreg(s.mf, class_of(m, t))
+	switch loc.kind {
+	case .Fp_Reg:
+		push(s.mf, mk_mv(r, loc.reg))
+	case .Int_Reg:
+		if fp {
+			push(s.mf, mk_r1(.Fmv_D_X if t == ir.T_DOUBLE else .Fmv_W_X, r, loc.reg))
+		} else {
+			push(s.mf, mk_mv(r, loc.reg))
+		}
+	case .Stack:
+		obj := new_incoming_object(s.mf, loc.off)
+		op := Op.Ld
+		if fp {
+			op = .Fld if t == ir.T_DOUBLE else .Flw
+		}
+		push(s.mf, mk_frame(mk_i(op, r, NO_REG, 0), obj))
+	}
+	return r
 }
 
 // libc functions the memory intrinsics become (their trailing i1 isvolatile
@@ -398,6 +555,19 @@ INTRINSIC_LIBCALLS := [?][2]string{
 	{"llvm.memset.", "memset"},
 }
 
+// llvm.<name>.f64 intrinsics that are libm functions of the same name
+// (the census list; .f32 would map to <name>f).
+@(private)
+MATH_LIBCALLS := [?]string{
+	"floor", "ceil", "pow", "log", "log2", "log10", "exp",
+	"sin", "cos", "tan", "asin", "acos", "atan2",
+}
+
+@(private)
+has_prefix :: proc(s, prefix: string) -> bool {
+	return len(s) >= len(prefix) && s[:len(prefix)] == prefix
+}
+
 @(private)
 select_call :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
 	m := s.m
@@ -406,89 +576,167 @@ select_call :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
 	fnty := ir.call_func_type(inst)
 	args := ir.call_args(f, inst)
 	n_fixed := len(ir.type_members(m, fnty))
+	ret_t := m.types[fnty].elem
 	sym := NO_SYM
 
 	if ir.value_tag(callee) == .Global {
 		g := &m.globals[ir.value_index(callee)]
 		sym = s.cg.syms[ir.value_index(callee)]
-		if len(g.name) > 5 && g.name[:5] == "llvm." {
-			found := false
-			for lc in INTRINSIC_LIBCALLS {
-				if len(g.name) >= len(lc[0]) && g.name[:len(lc[0])] == lc[0] {
-					sym = libcall_symbol(s.cg, lc[1])
-					args = args[:3]
-					n_fixed = 3
-					found = true
-				}
+		if has_prefix(g.name, "llvm.") {
+			if select_inline_intrinsic(s, ii, g.name, args) {
+				return
 			}
-			if !found {
-				isel_fail(s, "unsupported intrinsic @%s", g.name)
+			sym = intrinsic_libcall(s, g.name)
+			if has_prefix(g.name, "llvm.mem") {
+				args = args[:3]
+				n_fixed = 3
 			}
 		}
 	}
 
-	types := make([]ir.Type_Id, len(args), context.temp_allocator)
+	types := make([dynamic]ir.Type_Id, 0, len(args) + 2, context.temp_allocator)
+	vals := make([dynamic]Reg, 0, len(args) + 2, context.temp_allocator)
+	fixed_flat := 0
 	for a, i in args {
-		types[i] = ir.value_type(m, f, a)
-	}
-	locs, stack_bytes := classify_args(m, types, n_fixed)
-
-	// Materialize every argument first, then move them into place, so no
-	// argument computation runs between the moves into a0-a7.
-	vals := make([]Reg, len(args), context.temp_allocator)
-	for a, i in args {
-		r := use(s, a)
-		t := types[i]
-		ty := m.types[t]
-		if ty.kind == .Int && ty.width < 64 && .Zeroext in ir.call_arg_attrs(f, inst, u32(i)) {
-			r = zero_extend(s, r, ty.width)
+		t := ir.value_type(m, f, a)
+		if is_pair(m, t) {
+			lo, hi := use_pair(s, a)
+			append(&types, ir.T_I64, ir.T_I64)
+			append(&vals, lo, hi)
+		} else {
+			r := use(s, a)
+			ty := m.types[t]
+			if ty.kind == .Int && ty.width < 64 && .Zeroext in ir.call_arg_attrs(f, inst, u32(i)) {
+				r = zero_extend(s, r, ty.width)
+			}
+			append(&types, t)
+			append(&vals, r)
 		}
-		if ir.is_fp(m, t) && locs[i].kind == .Int_Reg {
-			x := new_vreg(s.mf, .Int)
-			push(s.mf, mk_r1(.Fmv_X_D if t == ir.T_DOUBLE else .Fmv_X_W, x, r))
-			r = x
+		if i == n_fixed - 1 {
+			fixed_flat = len(vals)
 		}
-		vals[i] = r
 	}
 	target := NO_REG
 	if sym == NO_SYM {
 		target = use(s, callee)
 	}
+	dst := s.vreg_of[ii] if ret_t != ir.T_VOID else NO_REG
+	if is_pair(m, ret_t) {
+		// returned in a0 (low half) and a1 (high half)
+		emit_call(s, sym, target, vals[:], types[:], fixed_flat, ir.T_VOID, {}, NO_REG, pair_ret = true)
+		push(s.mf, mk_mv(s.vreg_of[ii], A0))
+		push(s.mf, mk_mv(s.hi_of[ii], A1))
+		return
+	}
+	emit_call(s, sym, target, vals[:], types[:], fixed_flat, ret_t, ir.call_ret_attrs(f, inst), dst)
+}
+
+// The call sequence for values already in registers: moves into the
+// argument registers (or stores to the outgoing area), the call, and the
+// result moved into dst (normalized to the value representation).
+emit_call :: proc(s: ^Isel, sym: obj.Symbol_Id, target: Reg, vals: []Reg, types: []ir.Type_Id, n_fixed: int, ret_t: ir.Type_Id, ret_attrs: ir.Param_Attrs, dst: Reg, pair_ret := false) {
+	m := s.m
+	locs, stack_bytes := classify_args(m, types, n_fixed)
+	// FP values headed for integer registers move over first, so nothing
+	// runs between the moves into a0-a7.
+	regs := make([]Reg, len(vals), context.temp_allocator)
+	for v, i in vals {
+		regs[i] = v
+		if ir.is_fp(m, types[i]) && locs[i].kind == .Int_Reg {
+			x := new_vreg(s.mf, .Int)
+			push(s.mf, mk_r1(.Fmv_X_D if types[i] == ir.T_DOUBLE else .Fmv_X_W, x, v))
+			regs[i] = x
+		}
+	}
 	info := Call_Info{stack_bytes = u32(stack_bytes)}
 	for loc, i in locs {
 		switch loc.kind {
 		case .Int_Reg, .Fp_Reg:
-			push(s.mf, mk_mv(loc.reg, vals[i]))
+			push(s.mf, mk_mv(loc.reg, regs[i]))
 			info.args += {int(loc.reg)}
 		case .Stack:
 			op := Op.Sd
-			if reg_class(s.mf, vals[i]) == .Fp {
+			if reg_class(s.mf, regs[i]) == .Fp {
 				op = .Fsd if types[i] == ir.T_DOUBLE else .Fsw
 			}
-			push(s.mf, mk_store(op, vals[i], SP, loc.off))
+			push(s.mf, mk_store(op, regs[i], SP, loc.off))
 		}
 	}
-
-	ret_t := m.types[fnty].elem
 	if ret_t != ir.T_VOID {
 		info.results = RET_FA0 if ir.is_fp(m, ret_t) else RET_A0
+	}
+	if pair_ret {
+		info.results = reg_set_of(A0, A1)
 	}
 	if sym != NO_SYM {
 		push(s.mf, mk_call(s.mf, sym, info))
 	} else {
 		push(s.mf, mk_call_ind(s.mf, target, info))
 	}
+	if dst == NO_REG {
+		return
+	}
+	if ir.is_fp(m, ret_t) {
+		push(s.mf, mk_mv(dst, FA0))
+	} else {
+		tmp := new_vreg(s.mf, .Int)
+		push(s.mf, mk_mv(tmp, A0))
+		push(s.mf, mk_mv(dst, normalize(s, tmp, ret_t, ret_attrs)))
+	}
+}
 
-	if ret_t != ir.T_VOID {
-		dst := s.vreg_of[ii]
-		if ir.is_fp(m, ret_t) {
-			push(s.mf, mk_mv(dst, FA0))
-		} else {
-			tmp := new_vreg(s.mf, .Int)
-			push(s.mf, mk_mv(tmp, A0))
-			push(s.mf, mk_mv(dst, normalize(s, tmp, ret_t, ir.call_ret_attrs(f, inst))))
+// The libc / libm function an intrinsic becomes, or a loud failure.
+@(private)
+intrinsic_libcall :: proc(s: ^Isel, name: string) -> obj.Symbol_Id {
+	for lc in INTRINSIC_LIBCALLS {
+		if has_prefix(name, lc[0]) {
+			return libcall_symbol(s.cg, lc[1])
 		}
 	}
+	for fn in MATH_LIBCALLS {
+		if name == fmt.tprintf("llvm.%s.f64", fn) {
+			return libcall_symbol(s.cg, fn)
+		}
+		if name == fmt.tprintf("llvm.%s.f32", fn) {
+			return libcall_symbol(s.cg, fmt.aprintf("%sf", fn))
+		}
+	}
+	isel_fail(s, "unsupported intrinsic @%s", name)
+}
+
+// Intrinsics that are a few instructions: fabs, sqrt (hardware), abs.
+@(private)
+select_inline_intrinsic :: proc(s: ^Isel, ii: u32, name: string, args: []ir.Value) -> bool {
+	d := s.vreg_of[ii]
+	switch name {
+	case "llvm.fabs.f64", "llvm.fabs.f32":
+		a := use(s, args[0])
+		push(s.mf, mk_r(.Fsgnjx_D if name == "llvm.fabs.f64" else .Fsgnjx_S, d, a, a))
+	case "llvm.sqrt.f64", "llvm.sqrt.f32":
+		push(s.mf, mk_r1(.Fsqrt_D if name == "llvm.sqrt.f64" else .Fsqrt_S, d, use(s, args[0]), RM_DYN))
+	case "llvm.abs.i32", "llvm.abs.i64":
+		// (x ^ m) - m with m = x >> 63 (all ones if negative); the i32 form
+		// subtracts with subw so INT_MIN stays INT_MIN, as LLVM defines it
+		// when the poison flag is false.
+		x := use(s, args[0])
+		sign, t := new_vreg(s.mf, .Int), new_vreg(s.mf, .Int)
+		push(s.mf, mk_i(.Srai, sign, x, 63))
+		push(s.mf, mk_r(.Xor, t, x, sign))
+		push(s.mf, mk_r(.Subw if name == "llvm.abs.i32" else .Sub, d, t, sign))
+	case "llvm.va_start.p0":
+		// *ap = address of the first variadic argument
+		if !s.m.types[s.g.type].vararg {
+			isel_fail(s, "va_start in a function that is not variadic")
+		}
+		addr := new_vreg(s.mf, .Int)
+		push(s.mf, mk_frame(mk_i(.Addi, addr, NO_REG, 0), s.va_first))
+		push(s.mf, mk_store(.Sd, addr, use(s, args[0]), 0))
+	case "llvm.va_end.p0":
+		// nothing to release
+	case:
+		return false
+	}
+	return true
 }
 
 // An undefined global symbol for a libc function the module may not declare.
@@ -735,5 +983,259 @@ select_cond_br :: proc(s: ^Isel, inst: ^ir.Inst, bi: u32) {
 	} else {
 		push(s.mf, mk_branch(.Bne, c, ZERO, then_t))
 		push(s.mf, mk_j(else_t))
+	}
+}
+
+// --- addresses ---
+
+// a + k for a constant k (addi when it fits).
+add_const :: proc(s: ^Isel, a: Reg, k: i64) -> Reg {
+	if k == 0 {
+		return a
+	}
+	d := new_vreg(s.mf, .Int)
+	if fits_signed(k, 12) {
+		push(s.mf, mk_i(.Addi, d, a, k))
+	} else {
+		t := new_vreg(s.mf, .Int)
+		push(s.mf, mk_li(t, k))
+		push(s.mf, mk_r(.Add, d, a, t))
+	}
+	return d
+}
+
+// r * k for a constant k > 0 (a shift for powers of two).
+mul_const :: proc(s: ^Isel, r: Reg, k: u64) -> Reg {
+	if k == 1 {
+		return r
+	}
+	d := new_vreg(s.mf, .Int)
+	if k & (k - 1) == 0 {
+		sh := 0
+		for (u64(1) << uint(sh)) < k {
+			sh += 1
+		}
+		push(s.mf, mk_i(.Slli, d, r, i64(sh)))
+	} else {
+		t := new_vreg(s.mf, .Int)
+		push(s.mf, mk_li(t, i64(k)))
+		push(s.mf, mk_r(.Mul, d, r, t))
+	}
+	return d
+}
+
+@(private)
+const_int_of :: proc(s: ^Isel, v: ir.Value) -> (i64, bool) {
+	if ir.value_tag(v) != .Const {
+		return 0, false
+	}
+	c := &s.m.consts[ir.value_index(v)]
+	if c.kind != .Int {
+		return 0, false
+	}
+	return i64(c.val), true
+}
+
+// getelementptr with at most two indices (census): base + i0 * size(T)
+// + (field offset or i1 * size(element)). Constant parts fold into one
+// offset; variable indices are already sign-extended (the representation),
+// as GEP requires.
+@(private)
+select_gep :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
+	m := s.m
+	src := inst.type
+	addr := use(s, inst.ops[0])
+	off: i64
+	steps := [2]struct {
+		idx:  ir.Value,
+		size: u64,
+	}{}
+	n := 0
+	if k, ok := const_int_of(s, inst.ops[1]); ok {
+		off += k * i64(m.types[src].size)
+	} else {
+		steps[n] = {inst.ops[1], m.types[src].size}
+		n += 1
+	}
+	if inst.ops[2] != ir.NONE {
+		sty := m.types[src]
+		#partial switch sty.kind {
+		case .Struct:
+			k, ok := const_int_of(s, inst.ops[2])
+			if !ok {
+				isel_fail(s, "getelementptr with a non-constant struct index")
+			}
+			off += i64(ir.field_offset(m, src, int(k)))
+		case .Array:
+			esize := m.types[sty.elem].size
+			if k, ok := const_int_of(s, inst.ops[2]); ok {
+				off += k * i64(esize)
+			} else {
+				steps[n] = {inst.ops[2], esize}
+				n += 1
+			}
+		case:
+			isel_fail(s, "getelementptr: second index into a non-aggregate type")
+		}
+	}
+	for st in steps[:n] {
+		if st.size == 0 {
+			continue
+		}
+		scaled := mul_const(s, use(s, st.idx), st.size)
+		d := new_vreg(s.mf, .Int)
+		push(s.mf, mk_r(.Add, d, addr, scaled))
+		addr = d
+	}
+	push(s.mf, mk_mv(s.vreg_of[ii], add_const(s, addr, off)))
+}
+
+// switch as a compare chain: one beq per case, then a jump to the default.
+// (A jump table for dense switches is a later, measured optimization.)
+@(private)
+select_switch :: proc(s: ^Isel, inst: ^ir.Inst, bi: u32) {
+	f := s.f
+	c := use(s, ir.switch_cond(f, inst))
+	for k in 0 ..< ir.switch_cases(inst) {
+		target := edge_target(s, bi, ir.value_index(ir.switch_case_block(f, inst, k)))
+		v := use(s, ir.switch_case_value(f, inst, k))
+		push(s.mf, mk_branch(.Beq, c, v, target))
+	}
+	push(s.mf, mk_j(edge_target(s, bi, ir.value_index(ir.switch_default(f, inst)))))
+}
+
+// --- floating point ---
+
+@(private)
+select_fp_binary :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
+	a := use(s, inst.ops[0])
+	b := use(s, inst.ops[1])
+	dbl := inst.type == ir.T_DOUBLE
+	op: Op
+	#partial switch inst.op {
+	case .FAdd: op = .Fadd_D if dbl else .Fadd_S
+	case .FSub: op = .Fsub_D if dbl else .Fsub_S
+	case .FMul: op = .Fmul_D if dbl else .Fmul_S
+	case .FDiv: op = .Fdiv_D if dbl else .Fdiv_S
+	}
+	push(s.mf, mk_r(op, s.vreg_of[ii], a, b, RM_DYN))
+}
+
+// frem has no instruction: it is fmod / fmodf.
+@(private)
+select_frem :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
+	a := use(s, inst.ops[0])
+	b := use(s, inst.ops[1])
+	t := inst.type
+	sym := libcall_symbol(s.cg, "fmod" if t == ir.T_DOUBLE else "fmodf")
+	emit_call(s, sym, NO_REG, {a, b}, {t, t}, 2, t, {}, s.vreg_of[ii])
+}
+
+// fcmp to 0 or 1 from feq/flt/fle, which give 0 when an operand is NaN.
+// Ordered predicates are direct; unordered ones are the negation of the
+// opposite ordered predicate (ult = !oge, une = !oeq, ...).
+@(private)
+select_fcmp :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
+	mf := s.mf
+	d := s.vreg_of[ii]
+	pred := ir.FCmp_Pred(inst.sub)
+	if pred == .False || pred == .True {
+		push(mf, mk_li(d, 1 if pred == .True else 0))
+		return
+	}
+	a := use(s, inst.ops[0])
+	b := use(s, inst.ops[1])
+	dbl := ir.value_type(s.m, s.f, inst.ops[0]) == ir.T_DOUBLE
+	feq, flt, fle := Op.Feq_D, Op.Flt_D, Op.Fle_D
+	if !dbl {
+		feq, flt, fle = .Feq_S, .Flt_S, .Fle_S
+	}
+	// ordered predicate into r
+	ordered :: proc(s: ^Isel, p: ir.FCmp_Pred, a, b: Reg, feq, flt, fle: Op) -> Reg {
+		mf := s.mf
+		r := new_vreg(mf, .Int)
+		#partial switch p {
+		case .Oeq: push(mf, mk_r(feq, r, a, b))
+		case .Olt: push(mf, mk_r(flt, r, a, b))
+		case .Ole: push(mf, mk_r(fle, r, a, b))
+		case .Ogt: push(mf, mk_r(flt, r, b, a))
+		case .Oge: push(mf, mk_r(fle, r, b, a))
+		case .One:
+			x, y := new_vreg(mf, .Int), new_vreg(mf, .Int)
+			push(mf, mk_r(flt, x, a, b))
+			push(mf, mk_r(flt, y, b, a))
+			push(mf, mk_r(.Or, r, x, y))
+		case .Ord:
+			x, y := new_vreg(mf, .Int), new_vreg(mf, .Int)
+			push(mf, mk_r(feq, x, a, a))
+			push(mf, mk_r(feq, y, b, b))
+			push(mf, mk_r(.And, r, x, y))
+		}
+		return r
+	}
+	negated := ir.FCmp_Pred.False
+	#partial switch pred {
+	case .Oeq, .Olt, .Ole, .Ogt, .Oge, .One, .Ord:
+		push(mf, mk_mv(d, ordered(s, pred, a, b, feq, flt, fle)))
+		return
+	case .Ueq: negated = .One
+	case .Une: negated = .Oeq
+	case .Ult: negated = .Oge
+	case .Ule: negated = .Ogt
+	case .Ugt: negated = .Ole
+	case .Uge: negated = .Olt
+	case .Uno: negated = .Ord
+	}
+	push(mf, mk_i(.Xori, d, ordered(s, negated, a, b, feq, flt, fle), 1))
+}
+
+// Conversions. FP to integer rounds toward zero (rtz), as C and LLVM
+// require; integer to FP and double to float use the current rounding mode
+// (dyn, round to nearest by default), like LLVM.
+@(private)
+select_fp_cast :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
+	m := s.m
+	d := s.vreg_of[ii]
+	src := ir.value_type(m, s.f, inst.ops[0])
+	dst := inst.type
+	r := use(s, inst.ops[0])
+	#partial switch inst.op {
+	case .FPExt:
+		push(s.mf, mk_r1(.Fcvt_D_S, d, r, RM_DYN))
+	case .FPTrunc:
+		push(s.mf, mk_r1(.Fcvt_S_D, d, r, RM_DYN))
+	case .FPToSI, .FPToUI:
+		w := m.types[dst].width
+		signed := inst.op == .FPToSI
+		dbl := src == ir.T_DOUBLE
+		op: Op
+		if w == 64 {
+			op = (.Fcvt_L_D if dbl else .Fcvt_L_S) if signed else (.Fcvt_Lu_D if dbl else .Fcvt_Lu_S)
+		} else {
+			// 32-bit result, sign-extended by the instruction; narrower
+			// targets are re-extended (out-of-range results are poison)
+			op = (.Fcvt_W_D if dbl else .Fcvt_W_S) if signed else (.Fcvt_Wu_D if dbl else .Fcvt_Wu_S)
+		}
+		t := new_vreg(s.mf, .Int)
+		push(s.mf, mk_r1(op, t, r, RM_RTZ))
+		push(s.mf, mk_mv(d, t if w >= 32 else sign_extend(s, t, w)))
+	case .SIToFP, .UIToFP:
+		w := m.types[src].width
+		signed := inst.op == .SIToFP
+		dbl := dst == ir.T_DOUBLE
+		x := r
+		if w == 1 && signed {
+			x = new_vreg(s.mf, .Int) // i1 true is -1 as a signed value
+			push(s.mf, mk_r(.Sub, x, ZERO, r))
+		} else if w < 32 && !signed {
+			x = zero_extend(s, r, w)
+		}
+		op: Op
+		if w == 64 {
+			op = (.Fcvt_D_L if dbl else .Fcvt_S_L) if signed else (.Fcvt_D_Lu if dbl else .Fcvt_S_Lu)
+		} else {
+			op = (.Fcvt_D_W if dbl else .Fcvt_S_W) if signed else (.Fcvt_D_Wu if dbl else .Fcvt_S_Wu)
+		}
+		push(s.mf, mk_r1(op, d, x, RM_DYN))
 	}
 }

@@ -76,3 +76,12 @@ Every entry: date, machine, build, input, command, result.
 - `tests/ll/hello.ll` (clang 23.1.4, `-O1 -Xclang -disable-llvm-passes`) compiled by llrv, linked with musl, prints `hello 42` under qemu; `make test-ll` checks it and 12 other programs against clang -O1.
 - `build/llrv tests/ll/hello.ll -o hello.o -time` (release, Apple M1 Pro, indicative): read 1.3 ms, parse 0.2 ms, codegen 0.1 ms (isel 0.02, regalloc, frame and emit below 0.01), ELF 0.04 ms, write 1.3 ms. Reading and writing the files dominate at this size.
 - Object size: 1200 bytes (llrv) vs 1360 bytes (clang -O1 of the same .ll).
+
+## 2026-11-29: Lua and SQLite built by llrv (M2 gate, M3 gate)
+
+- Correctness: `make test-lua` (6 scripts) and `make test-sqlite` (`speedtest1 --size 2 --memdb --testset main --verify`: verification hash `244592 28e6676a...` identical to the clang -O1 build; shell smoke script identical) pass under qemu. All 36 corpus files compile.
+- Code quality, -O0 class (every value in a stack slot, naive allocator), qemu wall time, **not a performance measurement**: Lua scripts 2-4.5x slower than clang -O1, speedtest1 about 4-6x.
+- `build/llrv sqlite3.ll -o sqlite3.o -time` (release, Apple M1 Pro, 3 runs, indicative): total 153-163 ms: read 3-6, parse 49-59, codegen 92-96 (data 0.5, isel 14, regalloc 17, frame 16, emit 45-47), ELF 1, write 3-7 ms. For scale (net of process start-up, entry of 2026-11-28): clang -O0 913 ms, clang -O1 5003 ms on the same file.
+- Output: `.text` 7.5 MB vs 1.0 MB for clang -O1 (7.3x); object 8.0 MB vs 1.75 MB.
+- **Peak RSS 322 MB** (clang -O1: 352 MB). MIR and scratch memory are never freed between functions; to fix (per-function arena) before any memory number goes into the thesis.
+- Emit is the largest codegen phase (45 ms): `li_sequence` is computed twice per `li` (layout and encoding) and layout repeats while branch forms grow. Not optimized yet; measure first once M3 changes the code shape.

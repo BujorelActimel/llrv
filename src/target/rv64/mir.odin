@@ -199,6 +199,9 @@ MFunction :: struct {
 	calls:      [dynamic]Call_Info,
 	cur_block:  u32,
 	frame_size: i64, // set by lower_frame
+	// Variadic functions: bytes at the top of the frame where a<n>-a7 are
+	// saved, directly below the incoming stack arguments (set by isel).
+	va_save_bytes: i64,
 }
 
 new_vreg :: proc(f: ^MFunction, class: Reg_Class) -> Reg {

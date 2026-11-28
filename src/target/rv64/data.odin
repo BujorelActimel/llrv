@@ -253,13 +253,13 @@ write_const :: proc(cg: ^Codegen, sec: obj.Section_Id, v: ir.Value, t: ir.Type_I
 		}
 		write_zeros(o, sec, start + ty.size - obj.section_size(o, sec))
 	case .Gep:
-		sym, addend := const_address(cg, v, g)
+		sym, addend := const_address(cg, v, g.name)
 		reloc_here(cg, sec, sym, addend, t, g)
 	case .Ptr_To_Int:
 		if ty.size != 8 {
 			cg_fail("@%s: ptrtoint to a type narrower than 64 bits in an initializer", g.name)
 		}
-		sym, addend := const_address(cg, ir.const_operands(m, c)[0], g)
+		sym, addend := const_address(cg, ir.const_operands(m, c)[0], g.name)
 		reloc_here(cg, sec, sym, addend, t, g)
 	case .Int_To_Ptr:
 		op := const_of(m, ir.const_operands(m, c)[0])
@@ -272,23 +272,23 @@ write_const :: proc(cg: ^Codegen, sec: obj.Section_Id, v: ir.Value, t: ir.Type_I
 
 // A global's address plus a constant offset: a global, or a getelementptr
 // constant expression on one (possibly nested).
-@(private)
-const_address :: proc(cg: ^Codegen, v: ir.Value, g: ^ir.Global) -> (obj.Symbol_Id, i64) {
+// `ctx` names the global or function for error messages.
+const_address :: proc(cg: ^Codegen, v: ir.Value, ctx: string) -> (obj.Symbol_Id, i64) {
 	m := cg.m
 	if ir.value_tag(v) == .Global {
 		return cg.syms[ir.value_index(v)], 0
 	}
 	c := const_of(m, v)
 	if c == nil || c.kind != .Gep {
-		cg_fail("@%s: unsupported address expression in an initializer", g.name)
+		cg_fail("@%s: unsupported address expression", ctx)
 	}
 	ops := ir.const_operands(m, c)
-	sym, off := const_address(cg, ops[0], g)
+	sym, off := const_address(cg, ops[0], ctx)
 	cur := ir.Type_Id(c.val) // source element type
 	for idx_v, k in ops[1:] {
 		idx_c := const_of(m, idx_v)
 		if idx_c == nil || idx_c.kind != .Int {
-			cg_fail("@%s: non-constant index in a getelementptr initializer", g.name)
+			cg_fail("@%s: non-constant index in a getelementptr constant", ctx)
 		}
 		idx := i64(idx_c.val)
 		if k == 0 {
@@ -304,7 +304,7 @@ const_address :: proc(cg: ^Codegen, v: ir.Value, g: ^ir.Global) -> (obj.Symbol_I
 			off += idx * i64(m.types[cty.elem].size)
 			cur = cty.elem
 		case:
-			cg_fail("@%s: getelementptr into a non-aggregate type", g.name)
+			cg_fail("@%s: getelementptr into a non-aggregate type", ctx)
 		}
 	}
 	return sym, off

@@ -22,7 +22,16 @@ package rv64
 // label, or CALL_PLT). Global symbols always keep their relocation, since
 // the linker may bind them elsewhere.
 //
-// Branches are not relaxed yet: an out-of-range branch is a fatal error.
+// Branch relaxation: a conditional branch reaches +/-4 KiB, jal +/-1 MiB.
+// Every branch and jump starts in its short form; layout is repeated,
+// growing the forms of those out of range, until nothing changes (forms
+// only grow, so this terminates):
+//   conditional branch: Short   b<cond> target                      4 bytes
+//                       Medium  b<!cond> +8; jal x0, target          8 bytes
+//                       Far     b<!cond> +12; auipc t6; jalr x0, t6  12 bytes
+//   j / jal:            Short   jal rd, target                      4 bytes
+//                       Far     auipc t6; jalr rd, t6                8 bytes
+// t6 is free here: frame lowering only uses it inside one stack access.
 
 import "core:encoding/endian"
 import "core:fmt"
@@ -246,8 +255,14 @@ is_fallthrough :: proc(inst: ^MInst, block: u32) -> bool {
 	return inst.pseudo == .J && inst.block == block + 1
 }
 
+Branch_Form :: enum u8 {
+	Short,
+	Medium,
+	Far,
+}
+
 // Encoded size in bytes of one instruction in block `block`.
-inst_size :: proc(inst: ^MInst, block: u32) -> u64 {
+inst_size :: proc(inst: ^MInst, block: u32, form: Branch_Form = .Short) -> u64 {
 	switch inst.pseudo {
 	case .Li:
 		seq := li_sequence(inst.imm)
@@ -255,11 +270,31 @@ inst_size :: proc(inst: ^MInst, block: u32) -> u64 {
 	case .La, .Call:
 		return 8
 	case .J:
-		return 0 if is_fallthrough(inst, block) else 4
-	case .Call_Ind, .Mv, .Ret, .None:
+		if is_fallthrough(inst, block) {
+			return 0
+		}
+		return 4 if form == .Short else 8
+	case .None:
+		if INFO[inst.op].format == .B {
+			switch form {
+			case .Short:  return 4
+			case .Medium: return 8
+			case .Far:    return 12
+			}
+		}
+		if inst.op == .Jal {
+			return 4 if form == .Short else 8
+		}
+		return 4
+	case .Call_Ind, .Mv, .Ret:
 		return 4
 	}
 	unreachable()
+}
+
+@(private)
+INVERSE_BRANCH := #partial [Op]Op {
+	.Beq = .Bne, .Bne = .Beq, .Blt = .Bge, .Bge = .Blt, .Bltu = .Bgeu, .Bgeu = .Bltu,
 }
 
 // --- encoding ---
@@ -325,27 +360,71 @@ emit_function :: proc(e: ^Emitter, f: ^MFunction) {
 	obj.align_section(e.o, e.text, 4)
 	start := obj.section_size(e.o, e.text)
 
-	// Pass 1: block offsets relative to the function start.
+	// Pass 1: layout, repeated while branch forms grow.
 	block_off := make([]u64, len(f.blocks), context.temp_allocator)
-	off: u64
-	for b in 0 ..< u32(len(f.blocks)) {
-		block_off[b] = off
-		for &inst in block_insts(f, b) {
-			off += inst_size(&inst, b)
+	inst_off := make([]u64, len(f.insts), context.temp_allocator)
+	forms := make([]Branch_Form, len(f.insts), context.temp_allocator)
+	size: u64
+	for {
+		off: u64
+		for b in 0 ..< u32(len(f.blocks)) {
+			block_off[b] = off
+			blk := f.blocks[b]
+			for i in blk.first ..< blk.first + blk.n {
+				inst_off[i] = off
+				off += inst_size(&f.insts[i], b, forms[i])
+			}
+		}
+		size = off
+		changed := false
+		for b in 0 ..< u32(len(f.blocks)) {
+			blk := f.blocks[b]
+			for i in blk.first ..< blk.first + blk.n {
+				inst := &f.insts[i]
+				if !has_block_target(inst) || is_fallthrough(inst, b) {
+					continue
+				}
+				if inst.block == NO_BLOCK || int(inst.block) >= len(f.blocks) {
+					emit_fatal(f, "branch to an invalid block")
+				}
+				d := i64(block_off[inst.block]) - i64(inst_off[i])
+				want := Branch_Form.Short
+				if is_branch(inst) {
+					if !fits_signed(d, 13) {
+						want = .Medium if fits_signed(d - 4, 21) else .Far
+					}
+				} else if !fits_signed(d, 21) {
+					want = .Far
+				}
+				if want > forms[i] {
+					forms[i] = want
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			break
 		}
 	}
-	size := off
 
 	// Pass 2: encode.
 	for b in 0 ..< u32(len(f.blocks)) {
-		for &inst in block_insts(f, b) {
+		blk := f.blocks[b]
+		for i in blk.first ..< blk.first + blk.n {
+			inst := f.insts[i]
 			here := obj.section_size(e.o, e.text) - start
 			if .Frame in inst.flags {
 				emit_fatal(f, "unresolved frame object operand")
 			}
+			if has_block_target(&inst) {
+				if !is_fallthrough(&inst, b) {
+					emit_branch(e, f, &inst, i64(block_off[inst.block]) - i64(here), forms[i])
+				}
+				continue
+			}
 			switch inst.pseudo {
 			case .None:
-				emit_real(e, f, &inst, here, block_off)
+				emit_real(e, f, &inst)
 			case .Li:
 				rd := need(f, inst.rd, "li destination")
 				seq := li_sequence(inst.imm)
@@ -385,9 +464,7 @@ emit_function :: proc(e: ^Emitter, f: ^MFunction) {
 					word(e, .Addi, rd, rs, 0, 0)
 				}
 			case .J:
-				if !is_fallthrough(&inst, b) {
-					word(e, .Jal, 0, 0, 0, branch_offset(f, &inst, here, block_off, 21))
-				}
+				unreachable() // handled above
 			case .Ret:
 				word(e, .Jalr, 0, reg_num(RA), 0, 0)
 			}
@@ -405,20 +482,41 @@ emit_function :: proc(e: ^Emitter, f: ^MFunction) {
 	}
 }
 
+// A branch or jump to a block d bytes away, in the form layout chose.
 @(private)
-branch_offset :: proc(f: ^MFunction, inst: ^MInst, here: u64, block_off: []u64, bits: uint) -> i64 {
-	if inst.block == NO_BLOCK || int(inst.block) >= len(block_off) {
-		emit_fatal(f, "branch to an invalid block")
+emit_branch :: proc(e: ^Emitter, f: ^MFunction, inst: ^MInst, d: i64, form: Branch_Form) {
+	// auipc t6 + jalr rd, t6 reaching `delta` from the auipc
+	far_jump :: proc(e: ^Emitter, f: ^MFunction, rd: u8, delta: i64) {
+		if !fits_signed(delta + 0x800, 32) {
+			emit_fatal(f, "jump of %d bytes is out of range", delta)
+		}
+		word(e, .Auipc, reg_num(T6), 0, 0, i64(u32((delta + 0x800) >> 12) & 0xFFFFF))
+		word(e, .Jalr, rd, reg_num(T6), 0, sext(delta, 12))
 	}
-	d := i64(block_off[inst.block]) - i64(here)
-	if !fits_signed(d, bits) {
-		emit_fatal(f, "branch offset %d out of range (branch relaxation is not implemented yet)", d)
+	if is_branch(inst) {
+		rs1, rs2 := need(f, inst.rs1, "rs1"), need(f, inst.rs2, "rs2")
+		switch form {
+		case .Short:
+			word(e, inst.op, 0, rs1, rs2, d)
+		case .Medium:
+			word(e, INVERSE_BRANCH[inst.op], 0, rs1, rs2, 8)
+			word(e, .Jal, 0, 0, 0, d - 4)
+		case .Far:
+			word(e, INVERSE_BRANCH[inst.op], 0, rs1, rs2, 12)
+			far_jump(e, f, 0, d - 4)
+		}
+		return
 	}
-	return d
+	rd: u8 = 0 if inst.pseudo == .J else need(f, inst.rd, "rd")
+	if form == .Short {
+		word(e, .Jal, rd, 0, 0, d)
+	} else {
+		far_jump(e, f, rd, d)
+	}
 }
 
 @(private)
-emit_real :: proc(e: ^Emitter, f: ^MFunction, inst: ^MInst, here: u64, block_off: []u64) {
+emit_real :: proc(e: ^Emitter, f: ^MFunction, inst: ^MInst) {
 	info := INFO[inst.op]
 	rm: u8 = inst.rm if info.format == .R_Rm || info.format == .R1_Rm else 0
 	switch info.format {
@@ -430,14 +528,10 @@ emit_real :: proc(e: ^Emitter, f: ^MFunction, inst: ^MInst, here: u64, block_off
 		word(e, inst.op, need(f, inst.rd, "rd"), need(f, inst.rs1, "rs1"), 0, inst.imm)
 	case .S:
 		word(e, inst.op, 0, need(f, inst.rs1, "base"), need(f, inst.rs2, "value"), inst.imm)
-	case .B:
-		d := branch_offset(f, inst, here, block_off, 13)
-		word(e, inst.op, 0, need(f, inst.rs1, "rs1"), need(f, inst.rs2, "rs2"), d)
 	case .U:
 		word(e, inst.op, need(f, inst.rd, "rd"), 0, 0, inst.imm)
-	case .J:
-		d := branch_offset(f, inst, here, block_off, 21)
-		word(e, inst.op, need(f, inst.rd, "rd"), 0, 0, d)
+	case .B, .J:
+		unreachable() // emit_branch
 	case .Fixed:
 		word(e, inst.op, 0, 0, 0, 0)
 	}

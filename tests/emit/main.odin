@@ -16,7 +16,13 @@ package main
 //
 // emit.o also references functions defined later and global functions of
 // the same object, through la and call, to check that emit_finish resolves
-// exactly the references the assembler resolves.
+// exactly the references the assembler resolves, and has branches beyond
+// +/-4 KiB (relaxed to the medium form, as llvm-mc does).
+//
+//   far.o             branches and jumps beyond +/-1 MiB (far form). llvm-mc
+//                     cannot assemble those, so it is not compared; it is
+//                     linked into run and executed (a wrong target hits
+//                     ebreak). run's exit status becomes 115.
 //
 // Usage: emit_gen <out-dir>
 
@@ -277,9 +283,12 @@ build_run :: proc(m: ^Module) {
 	nine := obj.add_symbol(&m.o, "nine", obj.UNDEF, kind = .Func) // defined after main
 	rv64.push(f, rv64.mk_call(f, nine, {results = rv64.RET_A0}))
 	rv64.push(f, rv64.mk_r(.Add, rv64.S0, rv64.S0, rv64.A0)) // 113
+	far := obj.add_symbol(&m.o, "far", obj.UNDEF, bind = .Global) // far.o
+	rv64.push(f, rv64.mk_call(f, far, {results = rv64.RET_A0}))
+	rv64.push(f, rv64.mk_r(.Add, rv64.S0, rv64.S0, rv64.A0)) // 115
 	rv64.push(f, rv64.mk_la(rv64.A0, msg))
 	rv64.push(f, rv64.mk_call(f, puts, {args = rv64.reg_set_of(rv64.A0), results = rv64.RET_A0}))
-	rv64.push(f, rv64.mk_li(rv64.T1, 113))
+	rv64.push(f, rv64.mk_li(rv64.T1, 115))
 	rv64.push(f, rv64.mk_branch(.Beq, rv64.S0, rv64.T1, good)) // forward over `bad`
 
 	rv64.begin_block(f, bad)
@@ -317,9 +326,73 @@ main :: proc() {
 	build_li(m)
 	build_branches(m)
 	build_formats(m)
+	build_relax(m)
 	finish(m, dir, "emit")
+
+	fm := new_module("far.s")
+	build_far(fm)
+	finish(fm, dir, "far")
 
 	r := new_module("run.s")
 	build_run(r)
 	finish(r, dir, "run")
+}
+
+// Branches over about 6 KiB in both directions: medium form.
+build_relax :: proc(m: ^Module) {
+	f := new_func(m, "relax", .Global)
+	b0 := rv64.new_block(f)
+	b1 := rv64.new_block(f)
+	b2 := rv64.new_block(f)
+	b3 := rv64.new_block(f)
+	rv64.begin_block(f, b0)
+	rv64.push(f, rv64.mk_branch(.Bne, rv64.A0, rv64.ZERO, b2)) // forward over b1
+	rv64.begin_block(f, b1)
+	for _ in 0 ..< 1500 {
+		rv64.push(f, rv64.mk_i(.Addi, rv64.T0, rv64.T0, 1))
+	}
+	rv64.push(f, rv64.mk_j(b3))
+	rv64.begin_block(f, b2)
+	rv64.push(f, rv64.mk_branch(.Bltu, rv64.A0, rv64.A1, b1)) // backward over b1
+	rv64.push(f, rv64.mk_branch(.Bge, rv64.A0, rv64.A1, b0)) // further back
+	rv64.begin_block(f, b3)
+	rv64.push(f, rv64.mk_ret())
+}
+
+// far() returns 2 after jumping across 1 MiB blocks of ebreak:
+//   b0: t1 = 0; branch (always taken) forward over b1        far cond fwd
+//   b2: t1 += 1; if t1 < 2 goto b4 (over b3), else goto b6    far cond fwd, far j fwd
+//   b4: goto b2 (back over b3)                                 far j back
+//   b6: return t1
+build_far :: proc(m: ^Module) {
+	f := new_func(m, "far", .Global)
+	b := [7]u32{}
+	for &x in b {
+		x = rv64.new_block(f)
+	}
+	filler :: proc(f: ^rv64.MFunction) {
+		for _ in 0 ..< 270_000 {
+			rv64.push(f, rv64.mk_fixed(.Ebreak))
+		}
+	}
+	rv64.begin_block(f, b[0])
+	rv64.push(f, rv64.mk_li(rv64.T1, 0))
+	rv64.push(f, rv64.mk_li(rv64.T0, 1))
+	rv64.push(f, rv64.mk_branch(.Bne, rv64.T0, rv64.ZERO, b[2]))
+	rv64.begin_block(f, b[1])
+	filler(f)
+	rv64.begin_block(f, b[2])
+	rv64.push(f, rv64.mk_i(.Addi, rv64.T1, rv64.T1, 1))
+	rv64.push(f, rv64.mk_li(rv64.T2, 2))
+	rv64.push(f, rv64.mk_branch(.Blt, rv64.T1, rv64.T2, b[4]))
+	rv64.push(f, rv64.mk_j(b[6]))
+	rv64.begin_block(f, b[3])
+	filler(f)
+	rv64.begin_block(f, b[4])
+	rv64.push(f, rv64.mk_j(b[2]))
+	rv64.begin_block(f, b[5])
+	filler(f)
+	rv64.begin_block(f, b[6])
+	rv64.push(f, rv64.mk_mv(rv64.A0, rv64.T1))
+	rv64.push(f, rv64.mk_ret(rv64.RET_A0))
 }

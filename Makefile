@@ -3,7 +3,9 @@
 #
 #   make              release build -> build/llrv
 #   make debug        debug build   -> build/llrv-debug
-#   make test         unit tests, ELF writer, emit, data and program tests, smoke test
+#   make test         unit, ELF writer, emit, data, program, Lua and SQLite tests, smoke test
+#   make test-lua     Lua built by llrv vs clang -O1 on tests/lua (M2 gate)
+#   make test-sqlite  SQLite built by llrv vs clang -O1: speedtest1 --verify, shell (M3 gate)
 #   make roundtrip    parse + print the census corpus, checked with LLVM
 #   make bench-elf    ELF writer replay benchmark (ITERS=50)
 #   make bench-compile  compile time vs LLVM on the corpus (RUNS=5)
@@ -26,9 +28,9 @@ SRC     := $(shell find src -name '*.odin')
 OBJ_SRC := $(wildcard src/obj/*.odin)
 RV_SRC  := $(wildcard src/target/rv64/*.odin)
 COMMON  := $(wildcard tools/common/*.odin)
-TOOLS   := link qemu smoke objtest emittest datatest lltest roundtrip gencases elfbench compilebench
+TOOLS   := link qemu smoke objtest emittest datatest lltest luatest sqlitetest roundtrip gencases elfbench compilebench
 
-.PHONY: all release debug tools test test-unit test-obj test-emit test-data test-ll test-smoke roundtrip bench-elf bench-compile gencases clean
+.PHONY: all release debug tools test test-unit test-obj test-emit test-data test-ll test-lua test-sqlite test-smoke roundtrip bench-elf bench-compile gencases clean
 .SECONDEXPANSION:
 
 all: release
@@ -61,7 +63,7 @@ $(B)/elf_replay_bench: $(wildcard bench/elf_replay/*.odin) $(OBJ_SRC)
 	@mkdir -p $(@D)
 	$(ODIN) build bench/elf_replay -out:$@ -o:speed $(FLAGS)
 
-test: test-unit test-obj test-emit test-data test-ll test-smoke
+test: test-unit test-obj test-emit test-data test-ll test-lua test-sqlite test-smoke
 
 test-unit:
 	@mkdir -p $(B)
@@ -79,6 +81,12 @@ test-data: $(B)/tools/datatest $(B)/llrv-debug
 
 test-ll: $(B)/tools/lltest $(B)/llrv-debug
 	LLRV=$(B)/llrv-debug $(B)/tools/lltest
+
+test-lua: $(B)/tools/luatest $(B)/llrv-debug
+	LLRV=$(B)/llrv-debug $(B)/tools/luatest
+
+test-sqlite: $(B)/tools/sqlitetest $(B)/llrv-debug
+	LLRV=$(B)/llrv-debug $(B)/tools/sqlitetest
 
 test-smoke: $(B)/tools/smoke
 	$(B)/tools/smoke

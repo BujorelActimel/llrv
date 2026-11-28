@@ -7,8 +7,9 @@ package main
 //      with our emitted object (normalized object view). Equal objects mean
 //      emit's li expansion, branch offsets, relocations and labels match
 //      the assembler's;
-//   2. links run.o and runs it under qemu: it must print "emit ok" and exit
-//      with 113.
+//   2. links run.o with far.o (branches beyond 1 MiB, which llvm-mc cannot
+//      assemble) and runs it under qemu: it must print "emit ok" and exit
+//      with 115.
 //
 // Usage: emittest     (run through `make test-emit`)
 // Env:   LLVM_MC, LLVM_OBJDUMP, LLVM_READELF
@@ -48,12 +49,12 @@ main :: proc() {
 	}
 
 	exe := common.path(dir, "run")
-	common.link(exe, {common.path(dir, "run.o")})
+	common.link(exe, {common.path(dir, "run.o"), common.path(dir, "far.o")})
 	r := common.qemu_run(exe)
-	if r.stdout == "emit ok\n" && r.code == 113 {
+	if r.stdout == "emit ok\n" && r.code == 115 {
 		fmt.println("ok   run executes under qemu")
 	} else {
-		fmt.printfln("FAIL run: got %q (exit %d), want \"emit ok\" (exit 113)", r.stdout, r.code)
+		fmt.printfln("FAIL run: got %q (exit %d), want \"emit ok\" (exit 115)", r.stdout, r.code)
 		common.show(r.stderr, 10)
 		fail = true
 	}

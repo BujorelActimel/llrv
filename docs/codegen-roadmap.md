@@ -387,6 +387,8 @@ Progress:
 
 Lua's smoke scripts and benchmarks are the M2 exit test.
 
+- *2026-11-29: steps 3-12 done; the M2 exit gate (Lua) and the M3 acceptance gate (SQLite speedtest1) both pass, at -O0 quality.* `getelementptr` (constant parts folded), `ptrtoint`/`inttoptr` (also as constant expressions in operands), `switch` (compare chain), FP arithmetic, `fcmp` (all 16 predicates, NaN-correct), FP conversions, `frem` (`fmod`), `fabs`/`sqrt` in hardware and the census libm intrinsics as calls, `llvm.abs.i32`, variadic definitions (`va_start` with a register save area at the top of the frame), branch relaxation (short/medium/far forms, iterated layout), and `[2 x i64]` values (SQLite's `Token` passed by value) as register pairs. The whole corpus compiles. `make test-lua` builds Lua with llrv and clang -O1 and compares 6 scripts (smoke plus fib, sieve, bintree, mandel, strings); `make test-sqlite` compares `speedtest1 --verify` (same verification hash) and a shell SQL smoke script. Not done from the list: a jump table for dense switches (a later, measured optimization).
+
 ## 11. Pitfalls worth knowing in advance
 
 - `PCREL_LO12_*` relocations point at the **label on the `auipc`**, not at the target symbol. The linker finds the target through the auipc's `HI20` relocation.

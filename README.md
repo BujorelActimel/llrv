@@ -21,6 +21,10 @@ The parser translates `.ll` text directly into a compact in-memory form of LLVM 
 - Target: RV64IMD, `lp64d`, musl, static, non-PIC.
 - Input: unoptimized IR from `clang -O1 -Xclang -disable-llvm-passes -S -emit-llvm`.
 - Only the LLVM IR subset that Lua and SQLite actually use, measured by an IR census of both programs: 43 instructions, scalar integer and floating-point types, a few intrinsics. Anything else (vectors, exceptions, inline asm, ...) is rejected with a clear error.
+## Status
+
+Lua and SQLite compiled by llrv run correctly under qemu (output identical to clang -O1, `speedtest1 --verify` hash identical), at -O0 code quality so far. See `docs/status.md` for findings and next steps.
+
 ## Building and testing
 
 Needs Odin, clang/lld/LLVM tools (pinned version, see `docs/`), make, and Docker for running riscv64 binaries under qemu. All helper programs are Odin packages in `tools/`; make builds them.
