@@ -241,7 +241,7 @@ Input: physical MIR for one function. Output: bytes appended to `.text`, plus sy
 
 You already did `la` and `call` by hand in `tests/obj/hello/main.odin`; that code moves here.
 
-**`li` and the carry.** For a 32-bit value: `hi = (imm + 0x800) >> 12`, `lo = imm - (hi << 12)`, then `lui rd, hi & 0xFFFFF` and `addiw rd, rd, lo` (if `hi == 0`, a single `addi rd, zero, lo`; skip the `addiw` if `lo == 0`). The `+ 0x800` exists because `addi` sign-extends its 12-bit immediate: when bit 11 of `imm` is set, `lo` is negative, so `hi` has to be one bigger. Use `addiw`, not `addi`, after `lui`: on RV64, `lui` sign-extends bit 31. Example: `0x7FFFFFFF` gives `hi = 0x80000`, `lo = -1`; `lui` produces `0xFFFFFFFF80000000`, and only `addiw` (which wraps at 32 bits and sign-extends) turns that into `0x7FFFFFFF`. `addi` would give `0xFFFFFFFF7FFFFFFF`. For a 64-bit value, the standard recursion (what LLVM's `RISCVMatInt` does): take `lo12` = the low 12 bits sign-extended, materialize `(imm - lo12) >> 12` recursively, which may shift further while trailing zeros allow, then `slli` and `addi lo12`. Test it against `llvm-mc` with `li a0, <value>` on a list of edge cases: 0, 2047, 2048, -2048, -2049, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, INT64_MIN, INT64_MAX, 0x123456789ABCDEF0.
+**`li` and the carry.** For a 32-bit value: `hi = (imm + 0x800) >> 12`, `lo = imm - (hi << 12)`, then `lui rd, hi & 0xFFFFF` and `addiw rd, rd, lo` (if `hi == 0`, a single `addi rd, zero, lo`; skip the `addiw` if `lo == 0`). The `+ 0x800` exists because `addi` sign-extends its 12-bit immediate: when bit 11 of `imm` is set, `lo` is negative, so `hi` has to be one bigger. On RV64, `lui` sign-extends bit 31, so `addiw` is needed when `lui + lo` leaves the 32-bit range. Example: `0x7FFFFFFF` gives `hi = 0x80000`, `lo = -1`; `lui` produces `0xFFFFFFFF80000000`, and only `addiw` (which wraps at 32 bits and sign-extends) turns that into `0x7FFFFFFF`; `addi` would give `0xFFFFFFFF7FFFFFFF`. In every other case `addi` gives the same value, and LLVM uses `addi` there. For a 64-bit value, the standard recursion (what LLVM's `RISCVMatInt` does): take `lo12` = the low 12 bits sign-extended, materialize `(imm - lo12) >> 12` recursively, which may shift further while trailing zeros allow, then `slli` and `addi lo12`. On top of that recursion LLVM tries shorter alternatives (trailing zeros + final `slli`, leading zeros + final `srli`, a final `addi` that makes the rest end in more zeros, inverting negative values + final `xori -1`) and keeps the shortest. *Implemented in `emit.odin` (`li_sequence`) as a port of the base-ISA parts of `RISCVMatInt.cpp`; `make test-emit` checks it against llvm-mc on about 1300 values.*
 
 Expand `li` **before** layout, in a small expand step, so every remaining instruction has a fixed size: 4 bytes, or 8 for `la` and `call`.
 
@@ -313,10 +313,10 @@ Write `mir.odin` and `print.odin`. Build a tiny `MFunction` by hand in a unit te
 
 ### Checkpoint 2: emit for physical MIR
 
-Write `emit.odin`: pseudo expansion (`la`, `call`, `mv`, `ret`, `j`), `li` expansion, block layout, branch offsets, relocations, labels. Port `tests/obj/hello/main.odin` to build MIR instead of calling `rv64.encode` directly.
+Write `emit.odin`: pseudo expansion (`la`, `call`, `mv`, `ret`, `j`), `li` expansion, block layout, branch offsets, relocations, labels. *Implemented (2026-11-28).* Instead of porting `tests/obj/hello` (which stays as the ELF writer test, since it covers `PCREL_LO12_S` and pc-relative loads that MIR does not produce yet), `tests/emit` builds MIR by hand and `tools/emittest` (`make test-emit`) checks it.
 
 *Exit:*
-1. `make test-obj` still passes with the MIR-built object (same bytes as llvm-mc).
+1. A runnable MIR-built program (loop, direct and indirect calls, FP moves, `puts`) links and runs under qemu with the expected output and exit code.
 2. A `li` test: a function with one `li` per edge-case value, printed with the printer, assembled by `llvm-mc`, and compared byte for byte with our emitted object.
 3. A branch test: a hand-built loop (`li t0, 10; loop: addi t0, t0, -1; bnez t0, loop; ...`) with forward and backward branches, compared with llvm-mc.
 

@@ -344,7 +344,13 @@ write_function :: proc(sb: ^strings.Builder, f: ^MFunction, o: ^obj.Object) {
 		strings.write_string(sb, ":\n")
 		for &inst in block_insts(f, b) {
 			strings.write_byte(sb, '\t')
-			write_inst(sb, f, &inst, o)
+			if inst.pseudo == .J && inst.block == b + 1 {
+				// emit drops a jump to the next block; keep the dump in sync
+				strings.write_string(sb, "# fallthrough to ")
+				write_block_label(sb, f, inst.block)
+			} else {
+				write_inst(sb, f, &inst, o)
+			}
 			strings.write_byte(sb, '\n')
 		}
 	}
@@ -354,4 +360,20 @@ print_function :: proc(f: ^MFunction, o: ^obj.Object, allocator := context.alloc
 	sb := strings.builder_make(allocator)
 	write_function(&sb, f, o)
 	return strings.to_string(sb)
+}
+
+// A complete assembly file for the given functions: section, symbol
+// binding, type and size directives around each function. With physical
+// registers and resolved frame objects this is what emit produces, so
+// llvm-mc's object for it must equal ours (tools/emittest).
+write_asm_module :: proc(sb: ^strings.Builder, o: ^obj.Object, funcs: []^MFunction) {
+	strings.write_string(sb, "\t.text\n")
+	for f in funcs {
+		if f.sym != NO_SYM && o.symbols[f.sym].bind == .Global {
+			fmt.sbprintf(sb, "\t.globl\t%s\n", f.name)
+		}
+		fmt.sbprintf(sb, "\t.p2align\t2\n\t.type\t%s,@function\n", f.name)
+		write_function(sb, f, o)
+		fmt.sbprintf(sb, "\t.size\t%s, .-%s\n\n", f.name, f.name)
+	}
 }

@@ -61,7 +61,7 @@ vreg_loop :: proc(t: ^testing.T) {
 .LBB3_0:
 	li	v0, 10
 	fcvt.d.l	fv1, v0, rne
-	j	.LBB3_1
+	# fallthrough to .LBB3_1
 .LBB3_1:
 	addi	v0, v0, -1
 	bne	v0, zero, .LBB3_1

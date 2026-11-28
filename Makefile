@@ -3,7 +3,7 @@
 #
 #   make              release build -> build/llrv
 #   make debug        debug build   -> build/llrv-debug
-#   make test         unit tests, ELF writer test, toolchain smoke test
+#   make test         unit tests, ELF writer test, emit test, toolchain smoke test
 #   make roundtrip    parse + print the census corpus, checked with LLVM
 #   make bench-elf    ELF writer replay benchmark (ITERS=50)
 #   make gencases     regenerate the encoder test cases from llvm-mc
@@ -24,9 +24,9 @@ SRC     := $(shell find src -name '*.odin')
 OBJ_SRC := $(wildcard src/obj/*.odin)
 RV_SRC  := $(wildcard src/target/rv64/*.odin)
 COMMON  := $(wildcard tools/common/*.odin)
-TOOLS   := link qemu smoke objtest roundtrip gencases elfbench
+TOOLS   := link qemu smoke objtest emittest roundtrip gencases elfbench
 
-.PHONY: all release debug tools test test-unit test-obj test-smoke roundtrip bench-elf gencases clean
+.PHONY: all release debug tools test test-unit test-obj test-emit test-smoke roundtrip bench-elf gencases clean
 .SECONDEXPANSION:
 
 all: release
@@ -51,11 +51,15 @@ $(B)/obj/hello_gen: $(wildcard tests/obj/hello/*.odin) $(OBJ_SRC) $(RV_SRC)
 	@mkdir -p $(@D)
 	$(ODIN) build tests/obj/hello -out:$@ -debug $(FLAGS)
 
+$(B)/emit/emit_gen: $(wildcard tests/emit/*.odin) $(OBJ_SRC) $(RV_SRC)
+	@mkdir -p $(@D)
+	$(ODIN) build tests/emit -out:$@ -debug $(FLAGS)
+
 $(B)/elf_replay_bench: $(wildcard bench/elf_replay/*.odin) $(OBJ_SRC)
 	@mkdir -p $(@D)
 	$(ODIN) build bench/elf_replay -out:$@ -o:speed $(FLAGS)
 
-test: test-unit test-obj test-smoke
+test: test-unit test-obj test-emit test-smoke
 
 test-unit:
 	@mkdir -p $(B)
@@ -64,6 +68,9 @@ test-unit:
 
 test-obj: $(B)/tools/objtest $(B)/obj/hello_gen
 	$(B)/tools/objtest
+
+test-emit: $(B)/tools/emittest $(B)/emit/emit_gen
+	$(B)/tools/emittest
 
 test-smoke: $(B)/tools/smoke
 	$(B)/tools/smoke
