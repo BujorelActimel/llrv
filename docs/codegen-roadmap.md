@@ -382,6 +382,9 @@ M2 is "all census instructions at -O0 quality". With the structure above, almost
 11. Large frame offsets (section 5) and branch relaxation (section 6), before Lua's biggest functions.
 12. `[2 x i64]` loads and stores split into two `i64` operations, volatile accesses (just do not drop them), monotonic atomics as plain loads and stores (already decided), `returns_twice`: with everything in memory, `setjmp` already works. Remember that it stops working in M3.
 
+Progress:
+- *2026-11-29: steps 1 and 2 done.* Integer arithmetic for i1/i8/i16/i32/i64 under the value representation (`*w` instructions for i32; i8/i16 compute in 64 bits, zero-extend inputs of unsigned ops, re-extend results), `icmp` (no extension needed: sign extension preserves signed and unsigned order), branchless `select` (also FP, through integer registers), `br`/conditional `br` (fall through into `then` when it is next), `phi` as parallel copies with critical edges split into their own blocks. Large frames (step 11, pulled forward: the naive allocator's frames passed 2 KiB on the first real test): `t6` is reserved for sp-relative addresses beyond 12 bits. Tests: `tests/ll/arith.ll` (from `c/arith.c`), `tests/ll/narrow.ll` (hand-written: narrow widths, select, phi swap, loop exit through the latch).
+
 Lua's smoke scripts and benchmarks are the M2 exit test.
 
 ## 11. Pitfalls worth knowing in advance

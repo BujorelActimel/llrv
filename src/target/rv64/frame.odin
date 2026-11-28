@@ -13,8 +13,12 @@ package rv64
 //   low   +-------------------+ <- sp after the prologue
 //
 // F is rounded up to 16, so sp stays aligned at every call. No frame
-// pointer: the frame has a fixed size. Offsets must fit in 12 bits for now
-// (large frames come with M2).
+// pointer: the frame has a fixed size.
+//
+// Large frames: when F or an sp offset does not fit a 12-bit immediate, the
+// address is computed into t6 first (li t6, off; add t6, sp, t6), and sp is
+// adjusted with li + sub/add. t6 is reserved for this: isel and the
+// register allocator never use it.
 
 lower_frame :: proc(f: ^MFunction) {
 	has_call := false
@@ -41,9 +45,6 @@ lower_frame :: proc(f: ^MFunction) {
 		off += 8 // ra
 	}
 	size := (off + 15) & ~u64(15)
-	if size > 2047 {
-		cg_fail("frame: @%s: frame of %d bytes needs offsets beyond 12 bits (not implemented yet)", f.name, size)
-	}
 	f_size := i64(size)
 	for &obj in f.frame {
 		if obj.incoming {
@@ -56,9 +57,9 @@ lower_frame :: proc(f: ^MFunction) {
 	for b in 0 ..< u32(len(f.blocks)) {
 		first := u32(len(out))
 		if b == 0 && f_size > 0 {
-			append(&out, mk_i(.Addi, SP, SP, -f_size))
+			adjust_sp(&out, -f_size)
 			if has_call {
-				append(&out, mk_store(.Sd, RA, SP, f_size - 8))
+				sp_access(&out, mk_store(.Sd, RA, SP, f_size - 8))
 			}
 		}
 		for inst in block_insts(f, b) {
@@ -67,17 +68,18 @@ lower_frame :: proc(f: ^MFunction) {
 				n.flags -= {.Frame}
 				n.imm += f.frame[u32(n.rs1)].offset
 				n.rs1 = SP
-				if !fits_signed(n.imm, 12) {
-					cg_fail("frame: @%s: stack offset %d needs more than 12 bits (not implemented yet)", f.name, n.imm)
-				}
 			}
 			if n.pseudo == .Ret && f_size > 0 {
 				if has_call {
-					append(&out, mk_i(.Ld, RA, SP, f_size - 8))
+					sp_access(&out, mk_i(.Ld, RA, SP, f_size - 8))
 				}
-				append(&out, mk_i(.Addi, SP, SP, f_size))
+				adjust_sp(&out, f_size)
 			}
-			append(&out, n)
+			if n.pseudo == .None && n.rs1 == SP {
+				sp_access(&out, n)
+			} else {
+				append(&out, n)
+			}
 		}
 		append(&blocks, MBlock{first, u32(len(out)) - first})
 	}
@@ -86,4 +88,36 @@ lower_frame :: proc(f: ^MFunction) {
 	f.insts = out
 	f.blocks = blocks
 	f.frame_size = f_size
+}
+
+// sp += delta.
+@(private)
+adjust_sp :: proc(out: ^[dynamic]MInst, delta: i64) {
+	if fits_signed(delta, 12) {
+		append(out, mk_i(.Addi, SP, SP, delta))
+		return
+	}
+	append(out, mk_li(T6, abs(delta)))
+	append(out, mk_r(.Sub if delta < 0 else .Add, SP, SP, T6))
+}
+
+// An instruction with sp as its base (load, store, addi): as is when the
+// offset fits in 12 bits, otherwise through t6 = sp + offset.
+@(private)
+sp_access :: proc(out: ^[dynamic]MInst, inst: MInst) {
+	if fits_signed(inst.imm, 12) {
+		append(out, inst)
+		return
+	}
+	append(out, mk_li(T6, inst.imm))
+	if inst.op == .Addi {
+		// address computation: rd = sp + off
+		append(out, mk_r(.Add, inst.rd, SP, T6))
+		return
+	}
+	append(out, mk_r(.Add, T6, SP, T6))
+	n := inst
+	n.rs1 = T6
+	n.imm = 0
+	append(out, n)
 }

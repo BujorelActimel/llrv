@@ -27,6 +27,16 @@ Isel :: struct {
 	vreg_of: []Reg, // per IR instruction id; NO_REG for instructions without a result
 	block:   []u32, // IR block id -> MIR block
 	args:    []Reg, // per parameter
+	edges:   [dynamic]Edge, // split critical edges, filled after the IR blocks
+}
+
+// A MIR block created for the edge pred -> succ (IR block ids) of a
+// conditional branch into a block with phis: it holds that edge's phi
+// copies and jumps to succ.
+Edge :: struct {
+	mblock: u32,
+	pred:   u32,
+	succ:   u32,
 }
 
 class_of :: proc(m: ^ir.Module, t: ir.Type_Id) -> Reg_Class {
@@ -65,8 +75,15 @@ isel_function :: proc(cg: ^Codegen, f: ^ir.Function, id: u32) -> ^MFunction {
 			first = false
 		}
 		for ii := f.blocks[bi].first; ii != ir.NO_INDEX; ii = f.nodes[ii].next {
-			select_inst(&s, ii)
+			select_inst(&s, ii, bi)
 		}
+	}
+	// Split edges go after all IR blocks; each ends in an explicit jump.
+	for i := 0; i < len(s.edges); i += 1 {
+		e := s.edges[i]
+		begin_block(mf, e.mblock)
+		phi_copies(&s, e.pred, e.succ)
+		push(mf, mk_j(s.block[e.succ]))
 	}
 	return mf
 }
@@ -136,9 +153,22 @@ use :: proc(s: ^Isel, v: ir.Value) -> Reg {
 }
 
 @(private)
-select_inst :: proc(s: ^Isel, ii: u32) {
+select_inst :: proc(s: ^Isel, ii: u32, bi: u32) {
 	inst := &s.f.insts[ii]
 	#partial switch inst.op {
+	case .Add, .Sub, .Mul, .SDiv, .UDiv, .SRem, .URem, .Shl, .LShr, .AShr, .And, .Or, .Xor:
+		select_int_binary(s, ii, inst)
+	case .ICmp:
+		select_icmp(s, ii, inst)
+	case .Select:
+		select_select(s, ii, inst)
+	case .Phi:
+		// lowered as copies at the end of each predecessor (phi_copies)
+	case .Br:
+		phi_copies(s, bi, ir.value_index(inst.ops[0]))
+		push(s.mf, mk_j(s.block[ir.value_index(inst.ops[0])]))
+	case .Cond_Br:
+		select_cond_br(s, inst, bi)
 	case .Ret:
 		select_ret(s, inst)
 	case .Alloca:
@@ -503,4 +533,207 @@ select_int_cast :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
 		}
 	}
 	push(s.mf, mk_mv(s.vreg_of[ii], res))
+}
+
+// --- integer arithmetic, compares, select ---
+
+@(private)
+OP64 := #partial [ir.Opcode]Op {
+	.Add = .Add, .Sub = .Sub, .Mul = .Mul, .SDiv = .Div, .UDiv = .Divu,
+	.SRem = .Rem, .URem = .Remu, .Shl = .Sll, .LShr = .Srl, .AShr = .Sra,
+	.And = .And, .Or = .Or, .Xor = .Xor,
+}
+
+// i32 forms: 32-bit operation, result sign-extended (the representation).
+// and/or/xor have none: on sign-extended inputs the 64-bit result is
+// already sign-extended.
+@(private)
+OP32 := #partial [ir.Opcode]Op {
+	.Add = .Addw, .Sub = .Subw, .Mul = .Mulw, .SDiv = .Divw, .UDiv = .Divuw,
+	.SRem = .Remw, .URem = .Remuw, .Shl = .Sllw, .LShr = .Srlw, .AShr = .Sraw,
+	.And = .And, .Or = .Or, .Xor = .Xor,
+}
+
+@(private)
+select_int_binary :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
+	ty := s.m.types[inst.type]
+	if ty.kind != .Int {
+		isel_fail(s, "'%s' on a non-integer type", ir.OPCODE_NAMES[inst.op])
+	}
+	a := use(s, inst.ops[0])
+	b := use(s, inst.ops[1])
+	d := s.vreg_of[ii]
+	op := inst.op
+	switch ty.width {
+	case 64:
+		push(s.mf, mk_r(OP64[op], d, a, b))
+	case 32:
+		push(s.mf, mk_r(OP32[op], d, a, b))
+	case 1:
+		// arithmetic mod 2: add and sub are xor, mul is and
+		#partial switch op {
+		case .Add, .Sub, .Xor: push(s.mf, mk_r(.Xor, d, a, b))
+		case .Mul, .And:       push(s.mf, mk_r(.And, d, a, b))
+		case .Or:              push(s.mf, mk_r(.Or, d, a, b))
+		case:
+			isel_fail(s, "'%s' on i1 is not supported", ir.OPCODE_NAMES[op])
+		}
+	case 8, 16:
+		// 64-bit operation on the extended values. Unsigned ones need
+		// zero-extended inputs; results that can leave the width are
+		// re-extended. sdiv/srem/ashr/and/or/xor stay in range.
+		#partial switch op {
+		case .UDiv, .URem:
+			a = zero_extend(s, a, ty.width)
+			b = zero_extend(s, b, ty.width)
+		case .LShr:
+			a = zero_extend(s, a, ty.width)
+		}
+		t := new_vreg(s.mf, .Int)
+		push(s.mf, mk_r(OP64[op], t, a, b))
+		#partial switch op {
+		case .Add, .Sub, .Mul, .Shl, .UDiv, .URem, .LShr:
+			t = sign_extend(s, t, ty.width)
+		}
+		push(s.mf, mk_mv(d, t))
+	case:
+		isel_fail(s, "'%s' on i%d is not supported", ir.OPCODE_NAMES[op], ty.width)
+	}
+}
+
+// icmp to 0 or 1. Sign extension keeps both the signed and the unsigned
+// order of values of the same width, so no operand needs extending.
+@(private)
+select_icmp :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
+	a := use(s, inst.ops[0])
+	b := use(s, inst.ops[1])
+	d := s.vreg_of[ii]
+	mf := s.mf
+	not :: proc(mf: ^MFunction, d, t: Reg) { push(mf, mk_i(.Xori, d, t, 1)) }
+	switch ir.ICmp_Pred(inst.sub) {
+	case .Eq, .Ne:
+		x := new_vreg(mf, .Int)
+		push(mf, mk_r(.Xor, x, a, b))
+		if ir.ICmp_Pred(inst.sub) == .Eq {
+			push(mf, mk_i(.Sltiu, d, x, 1)) // seqz
+		} else {
+			push(mf, mk_r(.Sltu, d, ZERO, x)) // snez
+		}
+	case .Slt: push(mf, mk_r(.Slt, d, a, b))
+	case .Sgt: push(mf, mk_r(.Slt, d, b, a))
+	case .Ult: push(mf, mk_r(.Sltu, d, a, b))
+	case .Ugt: push(mf, mk_r(.Sltu, d, b, a))
+	case .Sle, .Sge, .Ule, .Uge:
+		// a <= b is !(b < a), a >= b is !(a < b)
+		t := new_vreg(mf, .Int)
+		#partial switch ir.ICmp_Pred(inst.sub) {
+		case .Sle: push(mf, mk_r(.Slt, t, b, a))
+		case .Sge: push(mf, mk_r(.Slt, t, a, b))
+		case .Ule: push(mf, mk_r(.Sltu, t, b, a))
+		case .Uge: push(mf, mk_r(.Sltu, t, a, b))
+		}
+		not(mf, d, t)
+	}
+}
+
+// select without branches (RV64IMD has no conditional move):
+// f ^ ((t ^ f) & -cond). FP values go through integer registers.
+@(private)
+select_select :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
+	m := s.m
+	mf := s.mf
+	c := use(s, inst.ops[0])
+	t := use(s, inst.ops[1])
+	f := use(s, inst.ops[2])
+	fp := ir.is_fp(m, inst.type)
+	to_int, to_fp := Op.Fmv_X_D, Op.Fmv_D_X
+	if inst.type == ir.T_FLOAT {
+		to_int, to_fp = .Fmv_X_W, .Fmv_W_X
+	}
+	if fp {
+		ti, fi := new_vreg(mf, .Int), new_vreg(mf, .Int)
+		push(mf, mk_r1(to_int, ti, t))
+		push(mf, mk_r1(to_int, fi, f))
+		t, f = ti, fi
+	}
+	mask, x, y, r := new_vreg(mf, .Int), new_vreg(mf, .Int), new_vreg(mf, .Int), new_vreg(mf, .Int)
+	push(mf, mk_r(.Sub, mask, ZERO, c))
+	push(mf, mk_r(.Xor, x, t, f))
+	push(mf, mk_r(.And, y, x, mask))
+	push(mf, mk_r(.Xor, r, f, y))
+	if fp {
+		push(mf, mk_r1(to_fp, s.vreg_of[ii], r))
+	} else {
+		push(mf, mk_mv(s.vreg_of[ii], r))
+	}
+}
+
+// --- control flow ---
+
+@(private)
+has_phis :: proc(s: ^Isel, bi: u32) -> bool {
+	first := s.f.blocks[bi].first
+	return first != ir.NO_INDEX && s.f.insts[first].op == .Phi
+}
+
+// The copies for the phis of `succ` on the edge from `pred`, as a parallel
+// copy: every incoming value goes to a temporary first, so a phi that reads
+// another phi of the same block sees the old value.
+@(private)
+phi_copies :: proc(s: ^Isel, pred, succ: u32) {
+	f := s.f
+	pred_v := ir.make_value(.Block, pred)
+	temps: [dynamic]Reg
+	temps.allocator = context.temp_allocator
+	for ii := f.blocks[succ].first; ii != ir.NO_INDEX && f.insts[ii].op == .Phi; ii = f.nodes[ii].next {
+		phi := &f.insts[ii]
+		found := false
+		for k in 0 ..< ir.phi_count(phi) {
+			if ir.phi_block(f, phi, k) == pred_v {
+				v := use(s, ir.phi_value(f, phi, k))
+				t := new_vreg(s.mf, reg_class(s.mf, v))
+				push(s.mf, mk_mv(t, v))
+				append(&temps, t)
+				found = true
+				break
+			}
+		}
+		if !found {
+			isel_fail(s, "phi without an entry for one of its predecessors")
+		}
+	}
+	k := 0
+	for ii := f.blocks[succ].first; ii != ir.NO_INDEX && f.insts[ii].op == .Phi; ii = f.nodes[ii].next {
+		push(s.mf, mk_mv(s.vreg_of[ii], temps[k]))
+		k += 1
+	}
+}
+
+// The MIR target for the edge pred -> succ of a conditional branch: succ
+// itself, or a new edge block when succ has phis (critical edge split, so
+// its copies only run on this edge).
+@(private)
+edge_target :: proc(s: ^Isel, pred, succ: u32) -> u32 {
+	if !has_phis(s, succ) {
+		return s.block[succ]
+	}
+	e := new_block(s.mf)
+	append(&s.edges, Edge{e, pred, succ})
+	return e
+}
+
+@(private)
+select_cond_br :: proc(s: ^Isel, inst: ^ir.Inst, bi: u32) {
+	c := use(s, inst.ops[0])
+	then_t := edge_target(s, bi, ir.value_index(inst.ops[1]))
+	else_t := edge_target(s, bi, ir.value_index(inst.ops[2]))
+	next := s.mf.cur_block + 1
+	if then_t == next {
+		// fall through into `then`
+		push(s.mf, mk_branch(.Beq, c, ZERO, else_t))
+		push(s.mf, mk_j(then_t))
+	} else {
+		push(s.mf, mk_branch(.Bne, c, ZERO, then_t))
+		push(s.mf, mk_j(else_t))
+	}
 }
