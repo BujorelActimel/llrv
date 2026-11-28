@@ -194,6 +194,7 @@ MFunction :: struct {
 	frame:      [dynamic]Frame_Object,
 	calls:      [dynamic]Call_Info,
 	cur_block:  u32,
+	frame_size: i64, // set by lower_frame
 }
 
 new_vreg :: proc(f: ^MFunction, class: Reg_Class) -> Reg {

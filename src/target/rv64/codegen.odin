@@ -2,11 +2,15 @@ package rv64
 
 // Module-level code generation: ir.Module -> obj.Object. Creates one symbol
 // per global first (so any reference, forward or not, has a Symbol_Id),
-// then lays out global variables into data sections (data.odin) and, from
-// checkpoint 4 on, compiles functions.
+// lays out global variables into data sections (data.odin), then compiles
+// each function in definition order:
+//
+//   isel (isel.odin) -> regalloc (ra_naive.odin) -> frame (frame.odin) -> emit
 
 import "core:fmt"
 import "core:os"
+import "core:strings"
+import "core:time"
 
 import "../../ir"
 import "../../obj"
@@ -18,6 +22,27 @@ Codegen :: struct {
 	syms: []obj.Symbol_Id, // per ir global
 }
 
+Codegen_Phase :: enum {
+	Data,
+	Isel,
+	Regalloc,
+	Frame,
+	Emit,
+}
+
+Codegen_Options :: struct {
+	// Collect the final MIR of every function (physical registers, frame
+	// resolved) as assembly text, for --emit-asm. Debugging aid: data is
+	// not included.
+	emit_asm: bool,
+}
+
+Codegen_Result :: struct {
+	object: obj.Object,
+	asm_text: string,
+	ms:     [Codegen_Phase]f64,
+}
+
 // Reports unsupported input and stops. Code generation never skips
 // something it does not understand.
 cg_fail :: proc(format: string, args: ..any) -> ! {
@@ -25,11 +50,17 @@ cg_fail :: proc(format: string, args: ..any) -> ! {
 	os.exit(1)
 }
 
-compile_module :: proc(m: ^ir.Module) -> obj.Object {
-	o: obj.Object
+compile_module :: proc(m: ^ir.Module, opts: Codegen_Options = {}) -> Codegen_Result {
+	res: Codegen_Result
+	o := &res.object
 	o.file_name = base_name(m.source_filename if m.source_filename != "" else m.path)
-	cg := Codegen{m = m, o = &o}
-	cg.e = Emitter{o = &o, text = obj.add_section(&o, ".text", .Text, 4)}
+	cg := Codegen{m = m, o = o}
+	cg.e = Emitter{o = o, text = obj.add_section(o, ".text", .Text, 4)}
+	t := time.tick_now()
+	lap :: proc(res: ^Codegen_Result, p: Codegen_Phase, t: ^time.Tick) {
+		res.ms[p] += time.duration_milliseconds(time.tick_since(t^))
+		t^ = time.tick_now()
+	}
 
 	cg.syms = make([]obj.Symbol_Id, len(m.globals))
 	for g, i in m.globals {
@@ -41,13 +72,37 @@ compile_module :: proc(m: ^ir.Module) -> obj.Object {
 			emit_global_var(&cg, g, cg.syms[gi])
 		}
 	}
-	for g in m.globals {
-		if g.kind == .Func && g.body != ir.NO_INDEX {
-			cg_fail("@%s: compiling functions is not implemented yet", g.name)
+	lap(&res, .Data, &t)
+
+	sb: strings.Builder
+	if opts.emit_asm {
+		sb = strings.builder_make()
+		strings.write_string(&sb, "\t.text\n")
+	}
+	for &f, i in m.funcs {
+		mf := isel_function(&cg, &f, u32(i))
+		lap(&res, .Isel, &t)
+		regalloc_naive(mf)
+		lap(&res, .Regalloc, &t)
+		lower_frame(mf)
+		lap(&res, .Frame, &t)
+		emit_function(&cg.e, mf)
+		lap(&res, .Emit, &t)
+		if opts.emit_asm {
+			if cg.o.symbols[mf.sym].bind == .Global {
+				fmt.sbprintf(&sb, "\t.globl\t%s\n", mf.name)
+			}
+			fmt.sbprintf(&sb, "\t.p2align\t2\n\t.type\t%s,@function\n", mf.name)
+			write_function(&sb, mf, cg.o)
+			fmt.sbprintf(&sb, "\t.size\t%s, .-%s\n\n", mf.name, mf.name)
 		}
 	}
 	emit_finish(&cg.e)
-	return o
+	lap(&res, .Emit, &t)
+	if opts.emit_asm {
+		res.asm_text = strings.to_string(sb)
+	}
+	return res
 }
 
 // The object symbol for a global, defined later if it has a body or an

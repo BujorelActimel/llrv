@@ -342,6 +342,8 @@ Then write `tools/lltest` (`make test-ll`): for every `tests/ll/*.ll`, compile w
 
 *Exit:* `ret42.ll` passes the harness (exit 42 from both builds).
 
+*Implemented (2026-11-28).* `isel.odin` (only `ret` so far, plus constant and global-address operands), `ra_naive.odin` (pulled forward from checkpoint 5: isel already produces vregs for constants), `frame.odin`, and `--emit-asm`. `tools/lltest` (`make test-ll`) is the harness; `tests/ll` has `ret42`, `ret_neg`, `ret_big` and `many_funcs` (FP, `zeroext` and void returns, a global address; compiled but not called yet).
+
 ### Checkpoint 5: vregs, allocas, loads, stores, and the naive allocator
 
 Decide and record the value representation (section 3). Implement `use`, constants via `li`, `alloca` as frame objects, `load`, `store`, `ret %v`, and `ra_naive.odin`. Now the frame has real objects, so the prologue and epilogue are non-trivial.

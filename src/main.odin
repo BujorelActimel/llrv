@@ -1,6 +1,7 @@
 package main
 
 import "core:fmt"
+import "core:strings"
 import "core:mem/virtual"
 import "core:os"
 import "core:time"
@@ -16,6 +17,8 @@ options:
                   (default for --emit-ll: stdout; without -o or --emit-ll
                   the input is only parsed and verified)
   --emit-ll       print the IR as textual LLVM IR instead of compiling
+  --emit-asm      print the generated code as assembly (debugging aid; no
+                  data sections) instead of writing an object
   --keep-hints    keep llvm.lifetime.* and llvm.expect.* calls
   --verify        run the IR verifier (default in debug builds)
   --no-verify     do not run the IR verifier
@@ -25,6 +28,7 @@ options:
 Phase :: struct {
 	name: string,
 	ms:   f64,
+	sub:  bool, // part of the previous phase, not counted in the total
 }
 
 die :: proc(format: string, args: ..any) -> ! {
@@ -40,7 +44,7 @@ main :: proc() {
 	context.allocator = virtual.arena_allocator(&arena)
 
 	input, output: string
-	emit_ll, timing := false, false
+	emit_ll, emit_asm, timing := false, false, false
 	verify := ODIN_DEBUG
 	opts: ir.Parse_Options
 
@@ -55,6 +59,7 @@ main :: proc() {
 			}
 			output = args[i]
 		case "--emit-ll":    emit_ll = true
+		case "--emit-asm":   emit_asm = true
 		case "--keep-hints": opts.keep_hints = true
 		case "--verify":     verify = true
 		case "--no-verify":  verify = false
@@ -79,7 +84,7 @@ main :: proc() {
 	phases := make([dynamic]Phase)
 	t := time.tick_now()
 	lap :: proc(phases: ^[dynamic]Phase, name: string, t: ^time.Tick) {
-		append(phases, Phase{name, time.duration_milliseconds(time.tick_since(t^))})
+		append(phases, Phase{name = name, ms = time.duration_milliseconds(time.tick_since(t^))})
 		t^ = time.tick_now()
 	}
 
@@ -114,12 +119,23 @@ main :: proc() {
 		lap(&phases, "write", &t)
 	}
 
-	if !emit_ll && output != "" {
-		o := rv64.compile_module(m)
+	if emit_asm || (!emit_ll && output != "") {
+		res := rv64.compile_module(m, {emit_asm = emit_asm})
 		lap(&phases, "codegen", &t)
-		bytes := obj.write(&o)
-		lap(&phases, "elf", &t)
-		if werr := os.write_entire_file(output, bytes); werr != nil {
+		for ms, p in res.ms {
+			// breakdown of "codegen", not added to the total
+			append(&phases, Phase{name = strings.to_lower(fmt.aprintf("  %v", p)), ms = ms, sub = true})
+		}
+		data: []u8
+		if emit_asm {
+			data = transmute([]u8)res.asm_text
+		} else {
+			data = obj.write(&res.object)
+			lap(&phases, "elf", &t)
+		}
+		if output == "" {
+			fmt.print(res.asm_text)
+		} else if werr := os.write_entire_file(output, data); werr != nil {
 			die("llrv: cannot write '%s': %v", output, werr)
 		}
 		lap(&phases, "write", &t)
@@ -128,9 +144,11 @@ main :: proc() {
 	if timing {
 		total: f64
 		for p in phases {
-			fmt.eprintfln("%-8s %.2f ms", p.name, p.ms)
-			total += p.ms
+			fmt.eprintfln("%-10s %.2f ms", p.name, p.ms)
+			if !p.sub {
+				total += p.ms
+			}
 		}
-		fmt.eprintfln("%-8s %.2f ms", "total", total)
+		fmt.eprintfln("%-10s %.2f ms", "total", total)
 	}
 }
