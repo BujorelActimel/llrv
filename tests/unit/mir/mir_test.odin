@@ -1,7 +1,7 @@
 package mir_test
 
 // MIR data structures and printer (checkpoint 1 of docs/codegen-roadmap.md).
-// Run:
+// Run with `make test-unit`, or:
 //
 //   odin test tests/unit/mir -out:build/mir_test
 //

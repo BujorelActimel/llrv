@@ -3,7 +3,8 @@ package main
 // Builds a hand-encoded hello-world object with src/obj and rv64.encode,
 // without isel. Covers every section kind and every relocation type the
 // writer supports. tests/obj/hello.s is the same program in assembly, for
-// comparison with llvm-mc; tests/obj/run.sh does both and runs the result.
+// comparison with llvm-mc; tools/objtest (`make test-obj`) does both and
+// runs the result.
 //
 // Usage: hello <out.o>
 

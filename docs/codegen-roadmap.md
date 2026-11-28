@@ -280,7 +280,7 @@ For each `ir.Global` with `kind == .Var` and an initializer:
 
 146 globals in the corpus have an initializer holding an address, so the `R_64` path is not optional for M2. For M1, `hello.ll` only needs a `Str` in `.rodata`.
 
-Use `llc` as the oracle here: `llc -O0 -filetype=obj x.ll` and compare `llvm-objdump -s -r -t` against ours, normalized the way `tests/obj/run.sh` does it.
+Use `llc` as the oracle here: `llc -O0 -filetype=obj x.ll` and compare `llvm-objdump -s -r -t` against ours, normalized with `common.object_view` (tools/common/riscv.odin), as `make test-obj` does.
 
 ## 8. Files
 
@@ -316,7 +316,7 @@ Write `mir.odin` and `print.odin`. Build a tiny `MFunction` by hand in a unit te
 Write `emit.odin`: pseudo expansion (`la`, `call`, `mv`, `ret`, `j`), `li` expansion, block layout, branch offsets, relocations, labels. Port `tests/obj/hello/main.odin` to build MIR instead of calling `rv64.encode` directly.
 
 *Exit:*
-1. `tests/obj/run.sh` still passes with the MIR-built object (same bytes as llvm-mc).
+1. `make test-obj` still passes with the MIR-built object (same bytes as llvm-mc).
 2. A `li` test: a function with one `li` per edge-case value, printed with the printer, assembled by `llvm-mc`, and compared byte for byte with our emitted object.
 3. A branch test: a hand-built loop (`li t0, 10; loop: addi t0, t0, -1; bnez t0, loop; ...`) with forward and backward branches, compared with llvm-mc.
 
@@ -336,7 +336,7 @@ Isel for `ret` with a constant, frame lowering with an empty frame, and the driv
 define i32 @main() { ret i32 42 }
 ```
 
-Then write `tests/ll/run.sh`: for every `tests/ll/*.ll`, compile with llrv and with `clang -O1 -c` from the same `.ll`, link both with `tests/qemu/link.sh`, run both under qemu, and compare stdout and exit code. Every later checkpoint adds `.ll` files here.
+Then write `tools/lltest` (`make test-ll`): for every `tests/ll/*.ll`, compile with llrv and with `clang -O1 -c` from the same `.ll`, link both with `common.link`, run both under qemu with `common.qemu_run`, and compare stdout and exit code. Every later checkpoint adds `.ll` files here.
 
 *Exit:* `ret42.ll` passes the harness (exit 42 from both builds).
 

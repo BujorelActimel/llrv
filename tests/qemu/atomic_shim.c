@@ -10,7 +10,7 @@
  * store of 1, 2, 4 or 8 bytes is single-copy atomic on RV64. llrv lowers the
  * same accesses to the same plain loads and stores inline.
  *
- * Built by tests/qemu/link.sh into build/qemu/libatomic_shim.a with the
+ * Built by tools/common (link) into build/qemu/libatomic_shim.a with the
  * pinned clang and the corpus flags. As an archive it is only pulled in by
  * objects that reference it. See docs/decisions.md (2026-11-16).
  */

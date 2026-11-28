@@ -67,3 +67,26 @@ Note (2026-10-28): all 38 atomic loads/stores in the corpus use `monotonic` orde
 **Bias, to disclose in the evaluation.** The baseline pays a call and return per atomic access, while llrv does a plain load or store inline. This favours llrv slightly. Most call sites are in configuration and initialization (`sqlite3_config`, `sqlite3_initialize`, soft heap limit), with some on per-statement paths (`sqlite3_step`, `sqlite3RunParser`). To do: once speedtest1 runs in the benchmark harness, count the dynamic shim calls (counting variant of the shim, or the qemu instruction-count plugin) and report them against the total instruction count.
 
 **Note.** Use `speedtest1 --testset main`. The default testset continues into "rtree", which is not compiled in, and exits with status 1.
+
+## 2026-11-28: Tools in Odin, built with make
+
+**Decision.** Every repository script is an Odin program under `tools/`, with shared code in `tools/common` (running commands, the Docker image, linking, qemu, normalized object dumps). A `Makefile` builds the compiler, the tools and the test programs, and is the single entry point (`make`, `make test`, `make roundtrip`, `make bench-elf`, `make gencases`). Odin is now the only language in the repository besides the C atomic shim and the Dockerfile.
+
+| Was | Now |
+|---|---|
+| `build.sh [release\|debug]` | `make` / `make debug` |
+| `tests/qemu/link.sh`, `run.sh`, `image.sh` | `tools/link`, `tools/qemu` (both on `common.link`, `common.qemu_run`, `common.ensure_image`) |
+| `tests/qemu/smoke.sh` | `tools/smoke` (`make test-smoke`) |
+| `tests/obj/run.sh` | `tools/objtest` (`make test-obj`) |
+| `tests/roundtrip.sh` | `tools/roundtrip` (`make roundtrip`) |
+| `tests/unit/encoder/gen_cases.py` | `tools/gencases` (`make gencases`) |
+| `bench/elf_replay.sh` | `tools/elfbench` (`make bench-elf`) |
+
+Older entries in this file and in `measurements.md` name the scripts that were current at the time; the table maps them.
+
+**Why.** One language for everything the thesis depends on, typed and checked by the same compiler, running the same on the Mac and the Linux PC. The census scripts (`census/`, local only, Linux only) are not part of the repository and stay as they are.
+
+**Consequences.**
+- Odin's random generator is not Python's, so the random operands in `tests/unit/encoder/cases.odin` changed once when regenerating (same 2055 cases, same edge cases, every encoding still from llvm-mc; the encoder passes all of them).
+- External tools are still called as processes: clang, the LLVM tools, docker, and `diff -u` for readable failure output.
+- Checked after the switch: `make test` (unit, ELF writer vs llvm-mc and under qemu, smoke), `make roundtrip` (36 of 36), `make bench-elf` (replayed sqlite3.o identical, replayed Lua runs; timings as before), and a planted one-byte change in an object is reported by the object comparison.

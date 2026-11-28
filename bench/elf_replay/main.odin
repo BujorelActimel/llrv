@@ -11,7 +11,7 @@ package main
 //
 // Prints one line per phase (min and median over the iterations) plus the
 // counts, and writes the replayed object to <out.o> for comparison with the
-// input (bench/elf_replay.sh does that).
+// input (tools/elfbench, `make bench-elf`, does that).
 //
 // Things the replay maps instead of copying:
 //   - STT_SECTION symbols become a local symbol named after the section at
