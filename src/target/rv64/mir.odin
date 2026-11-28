@@ -176,12 +176,16 @@ MBlock :: struct {
 
 FRAME_UNASSIGNED :: min(i64)
 
-// A stack location: alloca, spill slot, and later outgoing arguments and
-// callee-saved registers. Frame lowering fills in offset (from sp).
+// A stack location: alloca, spill slot, or an incoming stack argument.
+// Frame lowering fills in offset (from sp after the prologue).
 Frame_Object :: struct {
-	size:   u64,
-	align:  u32,
-	offset: i64,
+	size:     u64,
+	align:    u32,
+	offset:   i64,
+	// Incoming argument passed on the caller's stack: it lives at
+	// in_offset from sp at entry, above this function's frame.
+	incoming: bool,
+	in_offset: i64,
 }
 
 MFunction :: struct {
@@ -204,7 +208,13 @@ new_vreg :: proc(f: ^MFunction, class: Reg_Class) -> Reg {
 
 new_frame_object :: proc(f: ^MFunction, size: u64, align: u32) -> u32 {
 	assert(align > 0 && align & (align - 1) == 0, "frame object alignment must be a power of two")
-	append(&f.frame, Frame_Object{size, align, FRAME_UNASSIGNED})
+	append(&f.frame, Frame_Object{size = size, align = align, offset = FRAME_UNASSIGNED})
+	return u32(len(f.frame) - 1)
+}
+
+// The stack slot of an incoming argument at `off` bytes above sp at entry.
+new_incoming_object :: proc(f: ^MFunction, off: i64) -> u32 {
+	append(&f.frame, Frame_Object{size = 8, align = 8, offset = FRAME_UNASSIGNED, incoming = true, in_offset = off})
 	return u32(len(f.frame) - 1)
 }
 

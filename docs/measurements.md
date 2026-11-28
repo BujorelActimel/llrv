@@ -70,3 +70,9 @@ Every entry: date, machine, build, input, command, result.
 
 - llrv is about 12x faster than `llc -O0` at 50,000 functions; per function, codegen costs about 0.7 us (isel 7.2, regalloc 6.0, frame 5.1, emit 10.7 ms in total) and parsing 24 ms.
 - Code is 3x larger than llc's -O0: llrv's placeholder allocator gives every value a stack slot (store + reload, plus a 16-byte frame), while llc's fast allocator turns `ret i32 N` into `li a0, N; ret`. Expected; this is what M3 replaces.
+
+## 2026-11-29: M1 exit, hello.ll
+
+- `tests/ll/hello.ll` (clang 23.1.4, `-O1 -Xclang -disable-llvm-passes`) compiled by llrv, linked with musl, prints `hello 42` under qemu; `make test-ll` checks it and 12 other programs against clang -O1.
+- `build/llrv tests/ll/hello.ll -o hello.o -time` (release, Apple M1 Pro, indicative): read 1.3 ms, parse 0.2 ms, codegen 0.1 ms (isel 0.02, regalloc, frame and emit below 0.01), ELF 0.04 ms, write 1.3 ms. Reading and writing the files dominate at this size.
+- Object size: 1200 bytes (llrv) vs 1360 bytes (clang -O1 of the same .ll).

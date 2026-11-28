@@ -4,6 +4,8 @@ package rv64
 // objects, adds prologue and epilogue, and turns every frame-object operand
 // into an sp-relative one.
 //
+//         | incoming stack    |    arguments 9 and up, in the caller's
+//         | arguments         |    outgoing area: F + 0, F + 8, ...
 //   high  +-------------------+ <- sp at entry (16-byte aligned)
 //         | saved ra          |    F-8, if the function makes a call
 //         | frame objects     |    allocas, spill slots
@@ -26,6 +28,9 @@ lower_frame :: proc(f: ^MFunction) {
 
 	off := outgoing
 	for &obj in f.frame {
+		if obj.incoming {
+			continue
+		}
 		a := u64(obj.align)
 		off = (off + a - 1) & ~(a - 1)
 		obj.offset = i64(off)
@@ -40,6 +45,11 @@ lower_frame :: proc(f: ^MFunction) {
 		cg_fail("frame: @%s: frame of %d bytes needs offsets beyond 12 bits (not implemented yet)", f.name, size)
 	}
 	f_size := i64(size)
+	for &obj in f.frame {
+		if obj.incoming {
+			obj.offset = f_size + obj.in_offset
+		}
+	}
 
 	out := make([dynamic]MInst, 0, len(f.insts) + 8)
 	blocks := make([dynamic]MBlock, 0, len(f.blocks))
@@ -57,6 +67,9 @@ lower_frame :: proc(f: ^MFunction) {
 				n.flags -= {.Frame}
 				n.imm += f.frame[u32(n.rs1)].offset
 				n.rs1 = SP
+				if !fits_signed(n.imm, 12) {
+					cg_fail("frame: @%s: stack offset %d needs more than 12 bits (not implemented yet)", f.name, n.imm)
+				}
 			}
 			if n.pseudo == .Ret && f_size > 0 {
 				if has_call {

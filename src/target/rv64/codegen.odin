@@ -20,6 +20,7 @@ Codegen :: struct {
 	o:    ^obj.Object,
 	e:    Emitter,
 	syms: []obj.Symbol_Id, // per ir global
+	libcalls: map[string]obj.Symbol_Id, // runtime functions not declared by the module
 }
 
 Codegen_Phase :: enum {
