@@ -47,6 +47,13 @@ parse_module :: proc(path: string, src: []u8, opts: Parse_Options = {}) -> ^Modu
 			case "source_filename":
 				next(&p)
 				expect(&p, .Equal, "'='")
+				if p.tok.kind == .Str {
+					t := tok_text(&p)
+					if len(t) >= 2 && t[0] == '"' {
+						t = t[1:len(t) - 1]
+					}
+					m.source_filename = t
+				}
 				expect(&p, .Str, "string")
 			case "target":
 				parse_target(&p)
@@ -414,6 +421,7 @@ parse_global :: proc(p: ^Parser) {
 	g.type = ty
 	g.init = init
 	g.align = align
+	append(&p.m.var_order, gi)
 }
 
 parse_attr_group :: proc(p: ^Parser) {

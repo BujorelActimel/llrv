@@ -37,3 +37,22 @@ Every entry: date, machine, build, input, command, result.
 - Side findings:
   - The clang -O1 SQLite objects do not link with `tests/qemu/link.sh`: llc lowers the 38 atomic loads/stores to `__atomic_{load,store}_{1,2,4,8}` libcalls, and the link line has no libatomic. This affects the **baseline** build, not our compiler (we lower them to plain loads/stores). Resolved 2026-11-16 with `tests/qemu/atomic_shim.c` (see decisions.md); the clang -O1 `speedtest1 --size 1 --memdb --testset main` then links and exits 0 under qemu.
   - Linked from replayed objects, `.rodata` is 488 bytes larger, because the writer does not set `SHF_MERGE`/`SHF_STRINGS`, so lld does not merge duplicate strings across `.rodata.str1.1`. Irrelevant for speed; relevant only if we compare binary sizes.
+
+## 2026-11-28: compile time of what exists (parse, data-only codegen)
+
+- Machine: Apple M1 Pro, macOS, not a quiet machine. Build: `-o:speed`, Odin dev-2026-10; LLVM 23.1.4 (Homebrew). Command: `make bench-compile RUNS=5` (runs `make test-data` first). Wall time per command, minimum of 5 runs, summed over the 36 corpus files.
+- **Process start-up dominates small files on this machine**: launching a binary costs 15-40 ms (minimum; medians up to ~85 ms even for an empty C program), different per binary (llrv 21 ms, llvm-as 14 ms, llc 15 ms, clang 34 ms). Most likely security software scanning each exec. The "net" numbers subtract each binary's own start-up (minimum wall of a `--version` / `--help` run) per file. Thesis compile-time numbers should come from the Linux PC, not from this Mac.
+- Parsing the full corpus (llrv cannot compile functions yet):
+
+| | corpus net | sqlite3.ll net |
+|---|---|---|
+| llrv parse | 112 ms | 52 ms |
+| llrv parse + verify | 157 ms | 62 ms |
+| llvm-as (parse, verify, write bitcode) | 524 ms | 304 ms |
+| clang -O0 -c (full compile) | 1664 ms | 913 ms |
+| clang -O1 -c (full compile) | 7305 ms | 5003 ms |
+
+- Data-only modules (corpus with function bodies turned into declarations), `.ll` to `.o`, identical output (`make test-data`): llrv 80 ms vs `llc -O0` 170 ms for the corpus (2.1x); sqlite3: 9 ms vs 45 ms (4.9x).
+- llrv in-process (`-time`), sqlite3.ll: read 2.5 ms, parse 48.9 ms. Data-only sqlite3: parse 2.5, codegen 0.5, ELF 0.06, write 0.4-1.1 ms.
+- Peak RSS, sqlite3.ll: llrv parse 46 MB, llvm-as 102 MB, clang -O1 352 MB; data-only: llrv 5 MB, llc 34 MB.
+- Budget view: at the 5x target, compiling sqlite3.ll has about 1000 ms (clang -O1 net 5003 ms / 5); parsing takes 52 ms of that, about 5%. At 10x, about 10%. No parser optimization planned until a profile of the full pipeline says otherwise.

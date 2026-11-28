@@ -3,9 +3,10 @@
 #
 #   make              release build -> build/llrv
 #   make debug        debug build   -> build/llrv-debug
-#   make test         unit tests, ELF writer test, emit test, toolchain smoke test
+#   make test         unit tests, ELF writer, emit and data tests, toolchain smoke test
 #   make roundtrip    parse + print the census corpus, checked with LLVM
 #   make bench-elf    ELF writer replay benchmark (ITERS=50)
+#   make bench-compile  compile time vs LLVM on the corpus (RUNS=5)
 #   make gencases     regenerate the encoder test cases from llvm-mc
 #   make tools        build every tool (link, qemu, ...) into build/tools/
 #   make clean
@@ -19,14 +20,15 @@ FLAGS   := -vet -strict-style
 B       := build
 CORPUS  ?= census/work/out
 ITERS   ?= 50
+RUNS    ?= 5
 
 SRC     := $(shell find src -name '*.odin')
 OBJ_SRC := $(wildcard src/obj/*.odin)
 RV_SRC  := $(wildcard src/target/rv64/*.odin)
 COMMON  := $(wildcard tools/common/*.odin)
-TOOLS   := link qemu smoke objtest emittest roundtrip gencases elfbench
+TOOLS   := link qemu smoke objtest emittest datatest roundtrip gencases elfbench compilebench
 
-.PHONY: all release debug tools test test-unit test-obj test-emit test-smoke roundtrip bench-elf gencases clean
+.PHONY: all release debug tools test test-unit test-obj test-emit test-data test-smoke roundtrip bench-elf bench-compile gencases clean
 .SECONDEXPANSION:
 
 all: release
@@ -59,7 +61,7 @@ $(B)/elf_replay_bench: $(wildcard bench/elf_replay/*.odin) $(OBJ_SRC)
 	@mkdir -p $(@D)
 	$(ODIN) build bench/elf_replay -out:$@ -o:speed $(FLAGS)
 
-test: test-unit test-obj test-emit test-smoke
+test: test-unit test-obj test-emit test-data test-smoke
 
 test-unit:
 	@mkdir -p $(B)
@@ -72,6 +74,9 @@ test-obj: $(B)/tools/objtest $(B)/obj/hello_gen
 test-emit: $(B)/tools/emittest $(B)/emit/emit_gen
 	$(B)/tools/emittest
 
+test-data: $(B)/tools/datatest $(B)/llrv-debug
+	LLRV=$(B)/llrv-debug $(B)/tools/datatest
+
 test-smoke: $(B)/tools/smoke
 	$(B)/tools/smoke
 
@@ -80,6 +85,10 @@ roundtrip: $(B)/tools/roundtrip $(B)/llrv-debug
 
 bench-elf: $(B)/tools/elfbench $(B)/elf_replay_bench
 	$(B)/tools/elfbench $(ITERS)
+
+# Runs the data test first: no benchmark numbers from a build that fails it.
+bench-compile: test-data $(B)/tools/compilebench $(B)/llrv
+	LLRV=$(B)/llrv $(B)/tools/compilebench $(RUNS)
 
 gencases: $(B)/tools/gencases
 	$(B)/tools/gencases

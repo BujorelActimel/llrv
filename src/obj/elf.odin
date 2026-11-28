@@ -60,18 +60,30 @@ Section :: struct {
 	name:     string,
 	kind:     Section_Kind,
 	align:    u64,
+	entsize:  u64,  // > 0: mergeable section of entsize-byte entries (SHF_MERGE)
+	strings:  bool, // with entsize: null-terminated strings (SHF_STRINGS)
 	data:     [dynamic]u8, // empty for Bss
 	bss_size: u64,
 	relocs:   [dynamic]Reloc,
 }
 
+Visibility :: enum u8 {
+	Default,
+	Hidden,
+}
+
 Symbol :: struct {
-	name:    string,
-	section: Section_Id, // UNDEF for an external reference
-	value:   u64,        // offset within the section
-	size:    u64,
-	bind:    Bind,
-	kind:    Sym_Kind,
+	name:         string,
+	section:      Section_Id, // UNDEF for an external reference
+	value:        u64,        // offset within the section
+	size:         u64,
+	bind:         Bind,
+	kind:         Sym_Kind,
+	visibility:   Visibility,
+	// Written to .symtab only if a relocation refers to it (assembler-local
+	// symbols such as .L.str). Undefined symbols with default visibility
+	// always behave this way.
+	only_if_used: bool,
 }
 
 Object :: struct {
@@ -80,10 +92,22 @@ Object :: struct {
 	symbols:   [dynamic]Symbol,
 }
 
-add_section :: proc(o: ^Object, name: string, kind: Section_Kind, align: u64 = 1) -> Section_Id {
+// entsize > 0 makes the section mergeable (the linker may merge identical
+// entries); strings additionally marks the entries as null-terminated.
+add_section :: proc(o: ^Object, name: string, kind: Section_Kind, align: u64 = 1, entsize: u64 = 0, strings := false) -> Section_Id {
 	assert(align > 0 && align & (align - 1) == 0, "section alignment must be a power of two")
-	append(&o.sections, Section{name = name, kind = kind, align = align})
+	assert(!strings || entsize > 0, "a string section needs an entry size")
+	append(&o.sections, Section{name = name, kind = kind, align = align, entsize = entsize, strings = strings})
 	return Section_Id(len(o.sections) - 1)
+}
+
+find_section :: proc(o: ^Object, name: string) -> (Section_Id, bool) {
+	for s, i in o.sections {
+		if s.name == name {
+			return Section_Id(i), true
+		}
+	}
+	return 0, false
 }
 
 add_symbol :: proc(
@@ -94,8 +118,13 @@ add_symbol :: proc(
 	size: u64 = 0,
 	bind: Bind = .Local,
 	kind: Sym_Kind = .Notype,
+	visibility: Visibility = .Default,
+	only_if_used := false,
 ) -> Symbol_Id {
-	append(&o.symbols, Symbol{name, section, value, size, bind, kind})
+	append(&o.symbols, Symbol{
+		name = name, section = section, value = value, size = size,
+		bind = bind, kind = kind, visibility = visibility, only_if_used = only_if_used,
+	})
 	return Symbol_Id(len(o.symbols) - 1)
 }
 
@@ -177,6 +206,8 @@ reserve_bss :: proc(o: ^Object, section: Section_Id, size: u64) -> (offset: u64)
 @(private) SHF_WRITE     :: 0x1
 @(private) SHF_ALLOC     :: 0x2
 @(private) SHF_EXECINSTR :: 0x4
+@(private) SHF_MERGE     :: 0x10
+@(private) SHF_STRINGS   :: 0x20
 @(private) SHF_INFO_LINK :: 0x40
 
 @(private) STB_LOCAL  :: 0
@@ -186,6 +217,7 @@ reserve_bss :: proc(o: ^Object, section: Section_Id, size: u64) -> (offset: u64)
 @(private) STT_FUNC   :: 2
 @(private) STT_FILE   :: 4
 @(private) SHN_ABS    :: 0xFFF1
+@(private) STV_HIDDEN :: 2
 
 // Same content clang emits: Tag_RISCV_stack_align = 16 and the arch string
 // for rv64imd (F and Zicsr come with D, Zmmul with M).
@@ -256,6 +288,21 @@ write :: proc(o: ^Object, allocator := context.allocator) -> []u8 {
 	tmp := context.temp_allocator
 	n_user := len(o.sections)
 
+	// Which symbols are written: all except unreferenced undefined and
+	// only_if_used ones.
+	referenced := make([]bool, len(o.symbols), tmp)
+	for s in o.sections {
+		for r in s.relocs {
+			referenced[r.sym] = true
+		}
+	}
+	written := make([]bool, len(o.symbols), tmp)
+	for s, i in o.symbols {
+		// An undefined symbol with non-default visibility is kept: the
+		// visibility has to reach the linker (LLVM does the same).
+		written[i] = referenced[i] || (!s.only_if_used && (s.section != UNDEF || s.visibility != .Default))
+	}
+
 	// Symbol order: null, file, locals, globals.
 	sym_index := make([]u32, len(o.symbols), tmp)
 	next := u32(1)
@@ -263,14 +310,14 @@ write :: proc(o: ^Object, allocator := context.allocator) -> []u8 {
 		next += 1
 	}
 	for s, i in o.symbols {
-		if s.bind == .Local {
+		if written[i] && s.bind == .Local {
 			sym_index[i] = next
 			next += 1
 		}
 	}
 	first_global := next
 	for s, i in o.symbols {
-		if s.bind == .Global {
+		if written[i] && s.bind == .Global {
 			sym_index[i] = next
 			next += 1
 		}
@@ -314,6 +361,13 @@ write :: proc(o: ^Object, allocator := context.allocator) -> []u8 {
 		case .Data:   h.type = SHT_PROGBITS; h.flags = SHF_ALLOC | SHF_WRITE
 		case .Rodata: h.type = SHT_PROGBITS; h.flags = SHF_ALLOC
 		case .Bss:    h.type = SHT_NOBITS;   h.flags = SHF_ALLOC | SHF_WRITE
+		}
+		if s.entsize > 0 {
+			h.flags |= SHF_MERGE
+			h.entsize = s.entsize
+			if s.strings {
+				h.flags |= SHF_STRINGS
+			}
 		}
 		off = align_up(off, s.align)
 		h.offset = off
@@ -366,7 +420,7 @@ write :: proc(o: ^Object, allocator := context.allocator) -> []u8 {
 	}
 	for bind in Bind {
 		for s, i in o.symbols {
-			if s.bind == bind {
+			if written[i] && s.bind == bind {
 				sym_name[i] = strtab_add(&str, s.name)
 			}
 		}
@@ -441,10 +495,10 @@ write :: proc(o: ^Object, allocator := context.allocator) -> []u8 {
 	copy(out[shdrs[attr_idx].offset:], attrs)
 
 	sym_base := shdrs[symtab_idx].offset
-	put_sym :: proc(out: []u8, at: u64, name: u32, info: u8, shndx: u16, value, size: u64) {
+	put_sym :: proc(out: []u8, at: u64, name: u32, info: u8, shndx: u16, value, size: u64, other: u8 = 0) {
 		endian.unchecked_put_u32le(out[at:], name)
 		out[at + 4] = info
-		out[at + 5] = 0 // STV_DEFAULT
+		out[at + 5] = other // visibility
 		endian.unchecked_put_u16le(out[at + 6:], shndx)
 		endian.unchecked_put_u64le(out[at + 8:], value)
 		endian.unchecked_put_u64le(out[at + 16:], size)
@@ -453,6 +507,9 @@ write :: proc(o: ^Object, allocator := context.allocator) -> []u8 {
 		put_sym(out, sym_base + SYM_SIZE, file_name_off, STB_LOCAL << 4 | STT_FILE, SHN_ABS, 0, 0)
 	}
 	for s, i in o.symbols {
+		if !written[i] {
+			continue
+		}
 		bind: u8 = STB_GLOBAL if s.bind == .Global else STB_LOCAL
 		type: u8
 		switch s.kind {
@@ -468,7 +525,8 @@ write :: proc(o: ^Object, allocator := context.allocator) -> []u8 {
 		} else {
 			assert(s.bind == .Global, "undefined local symbol")
 		}
-		put_sym(out, sym_base + u64(sym_index[i]) * SYM_SIZE, sym_name[i], bind << 4 | type, shndx, s.value, s.size)
+		other: u8 = STV_HIDDEN if s.visibility == .Hidden else 0
+		put_sym(out, sym_base + u64(sym_index[i]) * SYM_SIZE, sym_name[i], bind << 4 | type, shndx, s.value, s.size, other)
 	}
 	copy(out[shdrs[strtab_idx].offset:], str.data[:])
 	copy(out[shdrs[shstrtab_idx].offset:], shstr.data[:])

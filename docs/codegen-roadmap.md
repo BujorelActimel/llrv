@@ -328,6 +328,8 @@ Write `data.odin` and the symbol setup (one symbol per IR global, linkage, decla
 
 *Exit:* a `.ll` file with only globals (a string, an `i32` array, a struct with padding, a `double`, a `zeroinitializer` array, a pointer to another global, a GEP into a string) produces sections, symbols and relocations that match `llc -O0 -filetype=obj` after normalization.
 
+*Implemented (2026-11-28)* in `src/target/rv64/codegen.odin` and `data.odin`; `llrv x.ll -o x.o` compiles data-only modules. Section choice, alignment and symbol rules follow LLVM's (mergeable `.rodata.strN.A` / `.rodata.cstN`, `.L` private symbols only when relocated against, unreferenced undefined symbols dropped, data in definition order). `make test-data` compares against llc on `tests/data/globals.ll` and on every corpus file reduced to its data (functions turned into declarations): all 37 match.
+
 ### Checkpoint 4: the smallest function, and the test harness
 
 Isel for `ret` with a constant, frame lowering with an empty frame, and the driver path `llrv x.ll -o x.o`.

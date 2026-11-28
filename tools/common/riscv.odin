@@ -151,9 +151,9 @@ exists_file :: proc(p: string) -> bool {
 // .data* and .rodata* section, and the sorted symbol table. Mapping
 // symbols ($x, $d) are dropped and section symbols are shown as plain local
 // symbols, so llvm-mc's, clang's and our objects compare equal when their
-// meaning is. With abi, also the e_flags line, the .bss / attributes /
-// GNU-stack section headers (without file offsets) and the RISC-V
-// attributes.
+// meaning is. With abi, also the e_flags line, the headers of all
+// allocated sections plus .riscv.attributes and .note.GNU-stack (type,
+// size, entry size, flags, alignment) and the RISC-V attributes.
 object_view :: proc(obj: string, abi := false) -> string {
 	sb := strings.builder_make()
 	drop_header :: proc(s: string) -> string {
@@ -216,18 +216,20 @@ object_view :: proc(obj: string, abi := false) -> string {
 				strings.write_byte(&sb, '\n')
 			}
 		}
+		// Section headers of allocated sections, .riscv.attributes and
+		// .note.GNU-stack: name, type, size, entry size, flags, alignment
+		// (no file offsets or section indices, which depend on order).
 		special: [dynamic]string
 		for line in strings.split_lines(headers) {
 			name, fields := section_header_fields(line)
-			if name == ".bss" || name == ".riscv.attributes" || name == ".note.GNU-stack" {
-				// drop the file offset (4th field)
-				kept: [dynamic]string
-				for f, i in fields {
-					if i != 3 {
-						append(&kept, f)
-					}
-				}
-				append(&special, strings.join(kept[:], " "))
+			// name type address off size es [flg] lk inf al
+			if len(fields) < 9 {
+				continue
+			}
+			flags := fields[6] if len(fields) == 10 else ""
+			if strings.contains(flags, "A") || name == ".riscv.attributes" || name == ".note.GNU-stack" {
+				append(&special, fmt.aprintf("%s %s size=%s es=%s flags=%s align=%s",
+					name, fields[1], fields[4], fields[5], flags, fields[len(fields) - 1]))
 			}
 		}
 		slice.sort(special[:])

@@ -6,12 +6,16 @@ import "core:os"
 import "core:time"
 
 import "ir"
+import "obj"
+import rv64 "target/rv64"
 
 USAGE :: `usage: llrv <input.ll> [options]
 
 options:
-  -o <file>       output file (default: stdout for --emit-ll)
-  --emit-ll       print the IR as textual LLVM IR
+  -o <file>       output file: the object file, or with --emit-ll the IR
+                  (default for --emit-ll: stdout; without -o or --emit-ll
+                  the input is only parsed and verified)
+  --emit-ll       print the IR as textual LLVM IR instead of compiling
   --keep-hints    keep llvm.lifetime.* and llvm.expect.* calls
   --verify        run the IR verifier (default in debug builds)
   --no-verify     do not run the IR verifier
@@ -105,6 +109,17 @@ main :: proc() {
 		if output == "" {
 			fmt.print(text)
 		} else if werr := os.write_entire_file(output, text); werr != nil {
+			die("llrv: cannot write '%s': %v", output, werr)
+		}
+		lap(&phases, "write", &t)
+	}
+
+	if !emit_ll && output != "" {
+		o := rv64.compile_module(m)
+		lap(&phases, "codegen", &t)
+		bytes := obj.write(&o)
+		lap(&phases, "elf", &t)
+		if werr := os.write_entire_file(output, bytes); werr != nil {
 			die("llrv: cannot write '%s': %v", output, werr)
 		}
 		lap(&phases, "write", &t)

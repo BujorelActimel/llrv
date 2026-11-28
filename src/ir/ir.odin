@@ -274,8 +274,9 @@ Const :: struct {
 }
 
 Module :: struct {
-	path:         string,
-	src:          []u8,
+	path:            string,
+	src:             []u8,
+	source_filename: string, // as written in the file; "" if absent
 	// types
 	types:        [dynamic]Type,
 	type_list:    [dynamic]Type_Id,
@@ -293,6 +294,9 @@ Module :: struct {
 	zero_consts:  map[Type_Id]Value,
 	// globals and functions
 	globals:      [dynamic]Global,
+	// Global variables in definition order (m.globals is in order of first
+	// reference). LLVM lays out data in definition order.
+	var_order:    [dynamic]u32,
 	global_names: map[string]u32,
 	funcs:        [dynamic]Function,
 	param_attrs:  [dynamic]Param_Attrs,
