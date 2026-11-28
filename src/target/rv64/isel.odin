@@ -8,6 +8,10 @@ package rv64
 // definition. IR blocks map one to one to MIR blocks, in layout order.
 // Anything not handled yet stops compilation with the opcode and function
 // name; nothing is skipped.
+//
+// Value representation (docs/decisions.md, 2026-11-28): i8/i16/i32 values
+// are kept sign-extended to 64 bits, i1 is 0 or 1, i64 and ptr use all
+// bits.
 
 import "core:fmt"
 
@@ -85,8 +89,14 @@ use :: proc(s: ^Isel, v: ir.Value) -> Reg {
 		c := &m.consts[idx]
 		#partial switch c.kind {
 		case .Int:
+			// c.val is sign-extended from the type width, which is the
+			// representation, except i1: true is 1, not -1.
+			val := i64(c.val)
+			if m.types[c.type].width == 1 {
+				val &= 1
+			}
 			r := new_vreg(s.mf, .Int)
-			push(s.mf, mk_li(r, i64(c.val))) // sign-extended from the type width
+			push(s.mf, mk_li(r, val))
 			return r
 		case .Null, .Zero:
 			if ir.is_fp(m, c.type) {
@@ -128,6 +138,12 @@ select_inst :: proc(s: ^Isel, ii: u32) {
 	#partial switch inst.op {
 	case .Ret:
 		select_ret(s, inst)
+	case .Alloca:
+		select_alloca(s, ii, inst)
+	case .Load:
+		select_load(s, ii, inst)
+	case .Store:
+		select_store(s, inst)
 	case:
 		isel_fail(s, "unsupported instruction '%s'", ir.OPCODE_NAMES[inst.op])
 	}
@@ -169,4 +185,69 @@ zero_extend :: proc(s: ^Isel, r: Reg, width: u32) -> Reg {
 	push(s.mf, mk_i(.Slli, t, r, i64(64 - width)))
 	push(s.mf, mk_i(.Srli, d, t, i64(64 - width)))
 	return d
+}
+
+// Alignment in bytes from an IR align field (log2 + 1, 0 = none).
+ir_align :: proc(a: u8) -> u32 {
+	return 0 if a == 0 else u32(1) << (a - 1)
+}
+
+// Every alloca is static (census: no dynamic allocas; the parser rejects
+// them), so it is a frame object. Its value is the object's address.
+@(private)
+select_alloca :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
+	ty := s.m.types[inst.type]
+	align := max(ty.align, ir_align(inst.align), 1)
+	obj := new_frame_object(s.mf, max(ty.size, 1), align)
+	push(s.mf, mk_frame(mk_i(.Addi, s.vreg_of[ii], NO_REG, 0), obj))
+}
+
+// Load and store opcodes by type. Loads keep the value representation:
+// lb/lh/lw sign-extend, i1 (stored as 0 or 1) is loaded with lbu.
+@(private)
+mem_ops :: proc(s: ^Isel, t: ir.Type_Id) -> (load, store: Op) {
+	ty := s.m.types[t]
+	#partial switch ty.kind {
+	case .Int:
+		switch ty.width {
+		case 1:  return .Lbu, .Sb
+		case 8:  return .Lb, .Sb
+		case 16: return .Lh, .Sh
+		case 32: return .Lw, .Sw
+		case 64: return .Ld, .Sd
+		}
+	case .Ptr:
+		return .Ld, .Sd
+	case .Float:
+		return .Flw, .Fsw
+	case .Double:
+		return .Fld, .Fsd
+	}
+	isel_fail(s, "load or store of unsupported type (kind %v, %d bytes)", ty.kind, ty.size)
+}
+
+// Atomic accesses: all are monotonic in the corpus and lower to plain
+// loads and stores (docs/decisions.md, 2026-10-27/28). Volatile accesses are
+// emitted like any other and never dropped or merged.
+@(private)
+check_ordering :: proc(s: ^Isel, inst: ^ir.Inst) {
+	ord := ir.Ordering(inst.sub)
+	if ord != .Not_Atomic && ord != .Unordered && ord != .Monotonic {
+		isel_fail(s, "atomic %s with ordering %s is not supported", ir.OPCODE_NAMES[inst.op], ir.ORDERING_NAMES[ord])
+	}
+}
+
+@(private)
+select_load :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
+	check_ordering(s, inst)
+	op, _ := mem_ops(s, inst.type)
+	push(s.mf, mk_i(op, s.vreg_of[ii], use(s, inst.ops[0]), 0))
+}
+
+@(private)
+select_store :: proc(s: ^Isel, inst: ^ir.Inst) {
+	check_ordering(s, inst)
+	_, op := mem_ops(s, ir.value_type(s.m, s.f, inst.ops[0]))
+	value := use(s, inst.ops[0])
+	push(s.mf, mk_store(op, value, use(s, inst.ops[1]), 0))
 }

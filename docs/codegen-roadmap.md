@@ -350,6 +350,8 @@ Decide and record the value representation (section 3). Implement `use`, constan
 
 *Exit:* `.ll` tests that store constants of each width (`i8`, `i16`, `i32`, `i64`, including negative values) into allocas, load them back, and return a value derived from them. All pass the harness. Add a check that no vreg survives the allocator.
 
+*Implemented (2026-11-28).* Value representation recorded in `docs/decisions.md`. `alloca` (frame object), `load`, `store` (all scalar widths, FP, pointers; volatile; monotonic atomics as plain accesses) in `isel.odin`; the post-allocation check is `check_physical`. Tests `tests/ll/mem_*.ll` (alloca, widths, globals, FP bits, pointers, i1). Limitation until checkpoint 6: a test can only observe the exit status, i.e. the low byte of one value.
+
 ### Checkpoint 6: calls, hello world (M1 exit)
 
 Global addresses via `la`, outgoing argument copies, `call`, result copy, incoming argument copies, `ra` saved in the prologue. Then a second function in the same file, defined after `main`, to test forward references and incoming arguments.

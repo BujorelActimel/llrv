@@ -90,3 +90,13 @@ Older entries in this file and in `measurements.md` name the scripts that were c
 - Odin's random generator is not Python's, so the random operands in `tests/unit/encoder/cases.odin` changed once when regenerating (same 2055 cases, same edge cases, every encoding still from llvm-mc; the encoder passes all of them).
 - External tools are still called as processes: clang, the LLVM tools, docker, and `diff -u` for readable failure output.
 - Checked after the switch: `make test` (unit, ELF writer vs llvm-mc and under qemu, smoke), `make roundtrip` (36 of 36), `make bench-elf` (replayed sqlite3.o identical, replayed Lua runs; timings as before), and a planted one-byte change in an object is reported by the object comparison.
+
+## 2026-11-28: Value representation of narrow integers
+
+**Decision.** In a 64-bit register, `i8`, `i16` and `i32` values are always sign-extended to 64 bits, and `i1` is always 0 or 1. `i64` and `ptr` use all bits.
+
+**Why.** RV64 produces this for free in the common cases: `lb`/`lh`/`lw` sign-extend, the `*w` instructions sign-extend their 32-bit result, `slt`/`sltu`/`seqz`/`snez` give 0 or 1, and the lp64 ABI already requires sign-extended `i32` arguments and returns. Comparisons and `sext` need no extra code. Arithmetic on `i8`/`i16` (and `i32` ops without a `*w` form) needs a re-extension; a later `sext`-elimination pass (CLAUDE.md, tier 5) removes the redundant ones, with a measurement.
+
+**Rejected.** LLVM's choice, "upper bits undefined, extend at the uses that care" (compares, division, right shifts, casts, ABI boundaries): less code at -O0, but every lowering must know which uses care, which is the more error-prone rule while the backend is young.
+
+**Consequences.** Integer constants are materialized sign-extended from their width (`i1` true as 1, not -1). `zeroext` arguments and returns are masked at the ABI boundary regardless of the representation.

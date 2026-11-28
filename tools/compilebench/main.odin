@@ -10,7 +10,11 @@ package main
 //   2. data-only modules (corpus files with function bodies removed, see
 //      tools/datatest): llrv vs llc -O0, .ll to .o. Both produce identical
 //      objects (make test-data), so this is like for like;
-//   3. llrv's phase breakdown (-time) and peak memory on sqlite3.ll.
+//   3. llrv's phase breakdown (-time) and peak memory on sqlite3.ll;
+//   4. -O0 on functions: a generated module made only of what llrv can
+//      compile so far (functions returning constants of every kind, plus
+//      globals), at two sizes: llrv vs llc -O0 vs clang -O0, time and .text
+//      size. Synthetic; says nothing yet about real programs.
 //
 // Usage: compilebench [runs]   (default 5; run through `make bench-compile`)
 // Needs the census corpus and `make test-data` (for the data-only files).
@@ -200,6 +204,41 @@ main :: proc() {
 	}
 	print_rows("data-only modules, .ll to .o (identical output)", data, 1)
 
+	// 4. -O0 on functions (synthetic)
+	fmt.println("\n== -O0, generated modules of functions llrv supports (synthetic)")
+	fmt.printfln("%-34s %8s %11s %11s %11s", "", "start", "wall", "net", ".text KB")
+	for n in ([]int{5000, 50000}) {
+		ll := common.path(out, fmt.aprintf("synth_%d.ll", n))
+		common.write_text(ll, synth_module(n))
+		fmt.printfln("-- %d functions, %d KB of IR", n, len(common.read_text(ll)) / 1024)
+		Cmd :: struct {
+			name:  string,
+			start: []string,
+			run:   []string,
+			obj:   string,
+		}
+		o1 := common.path(out, fmt.aprintf("synth_%d_llrv.o", n))
+		o2 := common.path(out, fmt.aprintf("synth_%d_llc.o", n))
+		o3 := common.path(out, fmt.aprintf("synth_%d_clang.o", n))
+		clang_cmd: [dynamic]string
+		append(&clang_cmd, common.clang())
+		append(&clang_cmd, ..CLANG_FLAGS)
+		append(&clang_cmd, "-O0", "-c", ll, "-o", o3)
+		cmds := []Cmd{
+			{"llrv .ll -> .o", args(LLRV, "--help"), args(LLRV, ll, "-o", o1), o1},
+			{"llc -O0 .ll -> .o", args(llc, "--version"), args(llc, "-O0", "-filetype=obj", "-mtriple=riscv64-unknown-linux-musl",
+				"-mattr=+m,+d,-relax", "-relocation-model=static", "-code-model=medium", ll, "-o", o2), o2},
+			{"clang -O0 -c", args(common.clang(), "--version"), clang_cmd[:], o3},
+		}
+		for c in cmds {
+			st := start_ms(c.start)
+			wall := min_ms(c.run, runs)
+			fmt.printfln("%-34s %s %s %s %s", c.name, num(st, 8), num(wall, 11), num(wall - st, 11), num(text_kb(c.obj), 11))
+		}
+		fmt.println("llrv phases (-time, one run):")
+		fmt.print(common.run({LLRV, ll, "-o", o1, "-time"}).stderr)
+	}
+
 	// 3. llrv phases and peak memory on sqlite3.ll
 	big: string
 	for f in corpus {
@@ -224,4 +263,39 @@ main :: proc() {
 	fmt.printfln("%-34s %s", "llrv data-only .ll -> .o", num(peak_mb({LLRV, big_data, "-o", common.path(out, "d.o")}), 8))
 	fmt.printfln("%-34s %s", "llc -O0 data-only .ll -> .o", num(peak_mb({llc, "-O0", "-filetype=obj", "-mtriple=riscv64-unknown-linux-musl",
 		"-mattr=+m,+d,-relax", "-relocation-model=static", "-code-model=medium", big_data, "-o", common.path(out, "d_llc.o")}), 8))
+}
+
+// A module of n functions returning constants (i32, i64, double, float,
+// zeroext i8, ptr to a global, void), with a global per 16 functions.
+synth_module :: proc(n: int) -> string {
+	sb := strings.builder_make()
+	strings.write_string(&sb, "target datalayout = \"e-m:e-p:64:64-i64:64-i128:128-n32:64-S128\"\n")
+	strings.write_string(&sb, "target triple = \"riscv64-unknown-linux-musl\"\n\n")
+	for i in 0 ..< n {
+		if i % 16 == 0 {
+			fmt.sbprintf(&sb, "@g%d = internal global i64 %d, align 8\n", i / 16, i)
+		}
+		switch i % 7 {
+		case 0: fmt.sbprintf(&sb, "define dso_local signext i32 @f%d() {{\n  ret i32 %d\n}}\n", i, i * 7919)
+		case 1: fmt.sbprintf(&sb, "define dso_local i64 @f%d() {{\n  ret i64 %d\n}}\n", i, i64(i) * 0x123456789)
+		case 2: fmt.sbprintf(&sb, "define dso_local double @f%d() {{\n  ret double %d.5\n}}\n", i, i)
+		case 3: fmt.sbprintf(&sb, "define dso_local float @f%d() {{\n  ret float 2.500000e-01\n}}\n", i)
+		case 4: fmt.sbprintf(&sb, "define dso_local zeroext i8 @f%d() {{\n  ret i8 %d\n}}\n", i, i % 256 - 128)
+		case 5: fmt.sbprintf(&sb, "define dso_local ptr @f%d() {{\n  ret ptr @g%d\n}}\n", i, i / 16)
+		case 6: fmt.sbprintf(&sb, "define dso_local void @f%d() {{\n  ret void\n}}\n", i)
+		}
+	}
+	return strings.to_string(sb)
+}
+
+// Size of .text in KB (llvm-readelf -S).
+text_kb :: proc(obj: string) -> f64 {
+	for line in strings.split_lines(common.must(common.llvm_readelf(), "-S", "-W", obj)) {
+		name, fields := common.section_header_fields(line)
+		if name == ".text" && len(fields) >= 5 {
+			v, _ := strconv.parse_u64(fields[4], 16)
+			return f64(v) / 1024
+		}
+	}
+	return -1
 }

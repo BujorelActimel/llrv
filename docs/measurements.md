@@ -56,3 +56,17 @@ Every entry: date, machine, build, input, command, result.
 - llrv in-process (`-time`), sqlite3.ll: read 2.5 ms, parse 48.9 ms. Data-only sqlite3: parse 2.5, codegen 0.5, ELF 0.06, write 0.4-1.1 ms.
 - Peak RSS, sqlite3.ll: llrv parse 46 MB, llvm-as 102 MB, clang -O1 352 MB; data-only: llrv 5 MB, llc 34 MB.
 - Budget view: at the 5x target, compiling sqlite3.ll has about 1000 ms (clang -O1 net 5003 ms / 5); parsing takes 52 ms of that, about 5%. At 10x, about 10%. No parser optimization planned until a profile of the full pipeline says otherwise.
+
+## 2026-11-28: -O0 on functions, synthetic (after checkpoint 4)
+
+- Same machine and caveats as the previous entry (process start-up subtracted per binary; Mac not quiet). Command: `make bench-compile RUNS=5`, section "-O0, generated modules".
+- Input: generated modules made only of what llrv compiles so far: n functions returning constants (i32, i64, double, float, zeroext i8, pointer to a global, void), a global per 16 functions. **Synthetic**: every function is a single `ret`, so per-function overhead dominates. Real code will look different; this says nothing about the 5x goal on the corpus.
+
+| | 5,000 functions: net ms | .text KB | 50,000 functions: net ms | .text KB |
+|---|---|---|---|---|
+| llrv `.ll -> .o` | 21 | 166 | 80 | 1688 |
+| `llc -O0` | 108 | 58 | 988 | 561 |
+| `clang -O0 -c` | 110 | 58 | 1063 | 561 |
+
+- llrv is about 12x faster than `llc -O0` at 50,000 functions; per function, codegen costs about 0.7 us (isel 7.2, regalloc 6.0, frame 5.1, emit 10.7 ms in total) and parsing 24 ms.
+- Code is 3x larger than llc's -O0: llrv's placeholder allocator gives every value a stack slot (store + reload, plus a 16-byte frame), while llc's fast allocator turns `ret i32 N` into `li a0, N; ret`. Expected; this is what M3 replaces.
