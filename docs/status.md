@@ -34,11 +34,11 @@ What exists: parser, IR, verifier and printer; RV64IMD encoder; ELF writer; mach
 - Cause: every value lives in a stack slot (store after each definition, reload before each use), constants and global addresses are rematerialized at every use, no addressing-mode folding, no compare-and-branch fusion.
 
 **Memory**
-- Peak RSS 322 MB on sqlite3.ll (clang -O1: 352 MB). MIR and scratch memory are never freed between functions. Must be fixed before any memory number goes into the thesis.
+- Peak RSS 75 MB on sqlite3.ll with a per-function arena (was 322 MB; clang -O1: 352 MB; llrv's parse alone: 48 MB).
 
 ## Next steps, in order
 
-1. **Per-function memory.** A per-function arena for isel, MIR and the scratch allocator, freed after emission; then re-measure peak RSS (target: well under llc's). Small, and every later number depends on it.
+1. ~~Per-function memory.~~ Done 2026-11-29: per-function arena, peak RSS 322 -> 75 MB.
 2. **Pass manager before the first pass** (CLAUDE.md 4.3): passes by name from `-passes=...`, per-pass timers and counters, the verifier after each pass in debug builds, a per-function bisect switch. Then `--emit-ll` after any pass, which enables the comparison with LLVM's passes.
 3. **mem2reg.** Dominator tree, phi placement (Cytron et al., or Braun et al., which fits a single pass over the flat IR), renaming. The largest single win on clang's unoptimized IR. Checked by the verifier, round-tripping through `opt -verify`, and the full differential suite; compared against `opt -passes=mem2reg` with the IR-size metrics.
 4. **Linear-scan register allocator** (the M3 core and the main quality lever): liveness and live intervals on MIR, linear scan with splitting and spill placement, coalescing of phi and argument copies, callee-saved registers `s0`-`s11` / `fs0`-`fs11` saved in the frame. The naive allocator stays available as a switch for bisecting. The machine checker (every use defined, no two live values in one register, calling convention respected) comes with it. `returns_twice` (Lua's `setjmp`): values live across the call must be kept in memory once they can live in registers.

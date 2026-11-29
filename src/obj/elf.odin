@@ -97,7 +97,14 @@ Object :: struct {
 add_section :: proc(o: ^Object, name: string, kind: Section_Kind, align: u64 = 1, entsize: u64 = 0, strings := false) -> Section_Id {
 	assert(align > 0 && align & (align - 1) == 0, "section alignment must be a power of two")
 	assert(!strings || entsize > 0, "a string section needs an entry size")
-	append(&o.sections, Section{name = name, kind = kind, align = align, entsize = entsize, strings = strings})
+	// The containers are created here, so they keep the allocator active
+	// when the section was added, not whichever is active at the first
+	// append (a caller may append under a shorter-lived allocator).
+	append(&o.sections, Section{
+		name = name, kind = kind, align = align, entsize = entsize, strings = strings,
+		data = make([dynamic]u8, context.allocator),
+		relocs = make([dynamic]Reloc, context.allocator),
+	})
 	return Section_Id(len(o.sections) - 1)
 }
 

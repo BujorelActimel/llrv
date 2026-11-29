@@ -14,6 +14,7 @@ package rv64
 // bits.
 
 import "core:fmt"
+import "core:strings"
 
 import "../../ir"
 import "../../obj"
@@ -748,8 +749,10 @@ libcall_symbol :: proc(cg: ^Codegen, name: string) -> obj.Symbol_Id {
 	if sym, ok := cg.libcalls[name]; ok {
 		return sym
 	}
-	sym := obj.add_symbol(cg.o, name, obj.UNDEF, bind = .Global)
-	cg.libcalls[name] = sym
+	// the name may come from the per-function arena: keep a copy
+	kept := strings.clone(name, cg.alloc)
+	sym := obj.add_symbol(cg.o, kept, obj.UNDEF, bind = .Global)
+	cg.libcalls[kept] = sym
 	return sym
 }
 

@@ -85,3 +85,9 @@ Every entry: date, machine, build, input, command, result.
 - Output: `.text` 7.5 MB vs 1.0 MB for clang -O1 (7.3x); object 8.0 MB vs 1.75 MB.
 - **Peak RSS 322 MB** (clang -O1: 352 MB). MIR and scratch memory are never freed between functions; to fix (per-function arena) before any memory number goes into the thesis.
 - Emit is the largest codegen phase (45 ms): `li_sequence` is computed twice per `li` (layout and encoding) and layout repeats while branch forms grow. Not optimized yet; measure first once M3 changes the code shape.
+
+## 2026-11-29: per-function arena
+
+- Change: everything a function needs during codegen (isel tables, MIR, allocator and frame rewrites, emit scratch) comes from one arena that is reset after the function is emitted; the object, symbols, fixups and the libcall cache use the module allocator.
+- `build/llrv sqlite3.ll -o sqlite3.o` (release, Apple M1 Pro, `/usr/bin/time -l`, 3 runs): peak RSS **75 MB** (before: 322 MB; parse alone: 48 MB). Total 143-158 ms (before: 153-163 ms). The object is byte-identical to before.
+- Remaining RSS above parsing: the 8 MB object and its growth (dynamic arrays double), symbols and fixups, and the arena block of the largest function (`sqlite3VdbeExec`). Revisit when M3 changes the size of MIR.

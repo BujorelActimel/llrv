@@ -6,8 +6,16 @@ package rv64
 // each function in definition order:
 //
 //   isel (isel.odin) -> regalloc (ra_naive.odin) -> frame (frame.odin) -> emit
+//
+// Memory: everything a function needs while it is compiled (MIR, isel
+// tables, scratch) comes from a per-function arena that is reset after the
+// function is emitted. What outlives the function (the object, symbols,
+// fixups, the libcall cache) uses the module allocator, cg.alloc; these
+// containers are created up front so they never pick up the arena.
 
 import "core:fmt"
+import "core:mem"
+import "core:mem/virtual"
 import "core:os"
 import "core:strings"
 import "core:time"
@@ -21,6 +29,7 @@ Codegen :: struct {
 	e:    Emitter,
 	syms: []obj.Symbol_Id, // per ir global
 	libcalls: map[string]obj.Symbol_Id, // runtime functions not declared by the module
+	alloc: mem.Allocator, // module lifetime (the object and everything in it)
 }
 
 Codegen_Phase :: enum {
@@ -55,8 +64,12 @@ compile_module :: proc(m: ^ir.Module, opts: Codegen_Options = {}) -> Codegen_Res
 	res: Codegen_Result
 	o := &res.object
 	o.file_name = base_name(m.source_filename if m.source_filename != "" else m.path)
-	cg := Codegen{m = m, o = o}
+	o.sections = make([dynamic]obj.Section, context.allocator)
+	o.symbols = make([dynamic]obj.Symbol, context.allocator)
+	cg := Codegen{m = m, o = o, alloc = context.allocator}
 	cg.e = Emitter{o = o, text = obj.add_section(o, ".text", .Text, 4)}
+	cg.e.fixups = make([dynamic]Fixup, cg.alloc)
+	cg.libcalls = make(map[string]obj.Symbol_Id, cg.alloc)
 	t := time.tick_now()
 	lap :: proc(res: ^Codegen_Result, p: Codegen_Phase, t: ^time.Tick) {
 		res.ms[p] += time.duration_milliseconds(time.tick_since(t^))
@@ -80,7 +93,14 @@ compile_module :: proc(m: ^ir.Module, opts: Codegen_Options = {}) -> Codegen_Res
 		sb = strings.builder_make()
 		strings.write_string(&sb, "\t.text\n")
 	}
+	fn_arena: virtual.Arena
+	if err := virtual.arena_init_growing(&fn_arena); err != nil {
+		cg_fail("cannot create the per-function arena: %v", err)
+	}
+	defer virtual.arena_destroy(&fn_arena)
 	for &f, i in m.funcs {
+		context.allocator = virtual.arena_allocator(&fn_arena)
+		context.temp_allocator = context.allocator
 		mf := isel_function(&cg, &f, u32(i))
 		lap(&res, .Isel, &t)
 		regalloc_naive(mf)
@@ -97,6 +117,8 @@ compile_module :: proc(m: ^ir.Module, opts: Codegen_Options = {}) -> Codegen_Res
 			write_function(&sb, mf, cg.o)
 			fmt.sbprintf(&sb, "\t.size\t%s, .-%s\n\n", mf.name, mf.name)
 		}
+		virtual.arena_free_all(&fn_arena)
+		context.allocator = cg.alloc
 	}
 	emit_finish(&cg.e)
 	lap(&res, .Emit, &t)
