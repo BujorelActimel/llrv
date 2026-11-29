@@ -84,3 +84,15 @@ diff_files :: proc(a, b: string) -> string {
 	}
 	return r.stdout
 }
+
+// The llrv command line for compiling `ll` to `o`, with any extra flags from
+// LLRV_FLAGS (space-separated, e.g. "-passes=mem2reg -verify-each"), so the
+// program tests can run with a pass pipeline.
+llrv_cmd :: proc(llrv, ll, o: string) -> []string {
+	cmd: [dynamic]string
+	append(&cmd, llrv, ll, "-o", o)
+	for f in strings.fields(env("LLRV_FLAGS", "")) {
+		append(&cmd, f)
+	}
+	return cmd[:]
+}

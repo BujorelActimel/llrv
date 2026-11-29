@@ -7,7 +7,7 @@ package main
 // a test file needs no expected output.
 //
 // Usage: lltest [name...]   (default: all; run through `make test-ll`)
-// Env:   LLRV (default build/llrv-debug), CLANG
+// Env:   LLRV (default build/llrv-debug), LLRV_FLAGS (extra flags, e.g. -passes=...), CLANG
 
 import "core:fmt"
 import "core:os"
@@ -32,7 +32,7 @@ main :: proc() {
 		ours := common.path(out, name)
 		ref := common.path(out, common.cat(name, "_clang"))
 
-		r := common.run({llrv, ll, "-o", ours_o})
+		r := common.run(common.llrv_cmd(llrv, ll, ours_o))
 		if !r.ok {
 			fmt.printfln("FAIL %-20s llrv: %s", name, common.head(r.stderr, 1))
 			fail += 1

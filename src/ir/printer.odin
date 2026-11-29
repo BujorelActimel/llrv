@@ -358,8 +358,12 @@ print_function :: proc(pr: ^Printer, g: ^Global) {
 
 	f := &m.funcs[g.body]
 	pr.f = f
-	pr.inums = make([]u32, len(f.insts), context.temp_allocator)
-	pr.bnums = make([]u32, len(f.blocks), context.temp_allocator)
+	// Own allocations, released below: freeing the whole temp allocator
+	// here would also free memory of the caller (e.g. its output buffer).
+	pr.inums = make([]u32, len(f.insts))
+	pr.bnums = make([]u32, len(f.blocks))
+	defer delete(pr.inums)
+	defer delete(pr.bnums)
 	num := ft.n
 	for bi := f.first_block; bi != NO_INDEX; bi = f.blocks[bi].next {
 		pr.bnums[bi] = num
@@ -379,7 +383,6 @@ print_function :: proc(pr: ^Printer, g: ^Global) {
 		}
 	}
 	strings.write_string(b, "}\n")
-	free_all(context.temp_allocator)
 }
 
 print_align :: proc(b: ^strings.Builder, a: u8) {

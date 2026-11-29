@@ -8,7 +8,7 @@ package main
 //   - the shell on every tests/sqlite/*.sql.
 //
 // Usage: sqlitetest [--size N]   (default 2; run through `make test-sqlite`)
-// Env:   LLRV (default build/llrv-debug), CLANG
+// Env:   LLRV (default build/llrv-debug), LLRV_FLAGS (extra flags, e.g. -passes=...), CLANG
 
 import "core:fmt"
 import "core:os"
@@ -36,7 +36,7 @@ main :: proc() {
 		ll := common.path(corpus, common.cat(name, ".ll"))
 		ours := common.path(out, common.cat(name, "_llrv.o"))
 		ref := common.path(out, common.cat(name, "_clang.o"))
-		r := common.run({llrv, ll, "-o", ours})
+		r := common.run(common.llrv_cmd(llrv, ll, ours))
 		if !r.ok {
 			common.die("sqlitetest: llrv failed on %s:\n%s", ll, common.head(r.stderr, 5))
 		}

@@ -1,6 +1,7 @@
 package main
 
 import "core:fmt"
+import "core:strconv"
 import "core:strings"
 import "core:mem/virtual"
 import "core:os"
@@ -8,6 +9,7 @@ import "core:time"
 
 import "ir"
 import "obj"
+import "opt"
 import rv64 "target/rv64"
 
 USAGE :: `usage: llrv <input.ll> [options]
@@ -22,7 +24,19 @@ options:
   --keep-hints    keep llvm.lifetime.* and llvm.expect.* calls
   --verify        run the IR verifier (default in debug builds)
   --no-verify     do not run the IR verifier
-  -time           print phase timings to stderr
+  -time           print phase timings to stderr (with one line per pass)
+
+middle-end (docs/passes.md):
+  -passes=<list>        run these passes / presets, comma-separated
+  -list-passes          list the registered passes and presets
+  -disable-pass=<list>  leave these passes out of the pipeline
+  -verify-each          run the IR verifier after every pass (default in
+                        debug builds; also implied by --verify)
+  -print-after=<list>   print the IR to stderr after these passes
+  -print-after-all      print the IR to stderr after every pass
+  -pass-funcs=<list>    run function passes only on these functions
+  -opt-bisect-limit=N   run only the first N pass applications, listing each
+  -pass-stats           print runs, changes, time and counters per pass
 `
 
 Phase :: struct {
@@ -36,6 +50,18 @@ die :: proc(format: string, args: ..any) -> ! {
 	os.exit(1)
 }
 
+// "-name=value" -> ("-name", "value", true)
+split_flag :: proc(a: string) -> (key, value: string, ok: bool) {
+	if len(a) < 2 || a[0] != '-' {
+		return
+	}
+	i := strings.index_byte(a, '=')
+	if i < 0 {
+		return
+	}
+	return a[:i], a[i + 1:], true
+}
+
 main :: proc() {
 	arena: virtual.Arena
 	if err := virtual.arena_init_growing(&arena); err != nil {
@@ -45,6 +71,18 @@ main :: proc() {
 
 	input, output: string
 	emit_ll, emit_asm, timing := false, false, false
+	popts := opt.DEFAULT_OPTIONS
+	popts.verify_each = ODIN_DEBUG
+	pass_stats := false
+	list := proc(v: string) -> []string {
+		out: [dynamic]string
+		for x in strings.split(v, ",") {
+			if t := strings.trim_space(x); t != "" {
+				append(&out, t)
+			}
+		}
+		return out[:]
+	}
 	verify := ODIN_DEBUG
 	opts: ir.Parse_Options
 
@@ -64,10 +102,38 @@ main :: proc() {
 		case "--verify":     verify = true
 		case "--no-verify":  verify = false
 		case "-time":        timing = true
+		case "-list-passes":
+			for p in opt.registered_passes() {
+				fmt.printfln("%-20s %-8v %s", p.name, p.kind, p.description)
+			}
+			for p in opt.PRESETS {
+				fmt.printfln("%-20s %-8s %s", p.name, "preset", p.pipeline if p.pipeline != "" else "(empty)")
+			}
+			return
+		case "-verify-each":     popts.verify_each = true
+		case "-print-after-all": popts.print_after_all = true
+		case "-pass-stats":      pass_stats = true
 		case "-h", "--help":
 			fmt.print(USAGE)
 			return
 		case:
+			if k, v, ok := split_flag(a); ok {
+				switch k {
+				case "-passes":       popts.pipeline = v
+				case "-disable-pass": popts.disabled = list(v)
+				case "-print-after":  popts.print_after = list(v)
+				case "-pass-funcs":   popts.only_funcs = list(v)
+				case "-opt-bisect-limit":
+					n, nok := strconv.parse_int(v)
+					if !nok {
+						die("llrv: -opt-bisect-limit needs a number")
+					}
+					popts.bisect_limit = n
+				case:
+					die("llrv: unknown option '%s'\n%s", a, USAGE)
+				}
+				continue
+			}
 			if len(a) > 0 && a[0] == '-' {
 				die("llrv: unknown option '%s'\n%s", a, USAGE)
 			}
@@ -106,6 +172,22 @@ main :: proc() {
 			os.exit(1)
 		}
 		lap(&phases, "verify", &t)
+	}
+
+	if popts.pipeline != "" {
+		popts.verify_each ||= verify
+		res := opt.run_pipeline(m, popts)
+		lap(&phases, "passes", &t)
+		for st in res.stats {
+			// breakdown of "passes", not added to the total
+			append(&phases, Phase{name = fmt.aprintf("  %s", st.name), ms = st.ms, sub = true})
+		}
+		if pass_stats {
+			fmt.eprint(opt.format_stats(res.stats))
+		}
+		if res.error != "" {
+			die("llrv: %s: %s", input, res.error)
+		}
 	}
 
 	if emit_ll {

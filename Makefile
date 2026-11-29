@@ -23,6 +23,8 @@ B       := build
 CORPUS  ?= census/work/out
 ITERS   ?= 50
 RUNS    ?= 5
+LLRV_FLAGS ?=
+export LLRV_FLAGS
 
 SRC     := $(shell find src -name '*.odin')
 OBJ_SRC := $(wildcard src/obj/*.odin)
@@ -69,6 +71,7 @@ test-unit:
 	@mkdir -p $(B)
 	$(ODIN) test tests/unit/encoder -out:$(B)/encoder_test $(FLAGS)
 	$(ODIN) test tests/unit/mir -out:$(B)/mir_test $(FLAGS)
+	$(ODIN) test tests/unit/passes -out:$(B)/passes_test $(FLAGS)
 
 test-obj: $(B)/tools/objtest $(B)/obj/hello_gen
 	$(B)/tools/objtest

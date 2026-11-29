@@ -10,7 +10,7 @@ package main
 // section 6).
 //
 // Usage: luatest [script...]   (default: all; run through `make test-lua`)
-// Env:   LLRV (default build/llrv-debug), CLANG
+// Env:   LLRV (default build/llrv-debug), LLRV_FLAGS (extra flags, e.g. -passes=...), CLANG
 
 import "core:fmt"
 import "core:os"
@@ -35,7 +35,7 @@ main :: proc() {
 	for ll in common.find_files(corpus, ".ll") {
 		name := common.stem_of(ll)
 		o := common.path(out, "llrv", common.cat(name, ".o"))
-		r := common.run({llrv, ll, "-o", o})
+		r := common.run(common.llrv_cmd(llrv, ll, o))
 		if !r.ok {
 			common.die("luatest: llrv failed on %s:\n%s", ll, common.head(r.stderr, 5))
 		}
