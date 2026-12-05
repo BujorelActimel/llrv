@@ -1,6 +1,6 @@
 # Status and next steps
 
-Last updated: 2026-11-29. Details of every number are in `measurements.md`, design choices in `decisions.md`, the code generation plan in `codegen-roadmap.md`.
+Last updated: 2026-12-04. Details of every number are in `measurements.md`, design choices in `decisions.md`, the code generation plan in `codegen-roadmap.md`.
 
 ## Where the project stands
 
@@ -48,7 +48,7 @@ What exists: parser, IR, verifier and printer; RV64IMD encoder; ELF writer; mach
 
 ## Open items and risks
 
-- **Order the board in December** (CLAUDE.md, early actions). Runtime numbers for the thesis need it.
+- ~~Order the board in December.~~ Ordered 2026-12-04: VisionFive 2, 4 GB, v1.3B, case with fan (`decisions.md`). Still to buy: a 32 GB microSD card and an Ethernet cable; optionally a 3.3 V USB-serial adapter.
 - The thesis compile-time numbers need a quiet Linux machine (see the Mac finding above).
 - M3 is still the schedule risk, now for quality rather than correctness: the differential suite (Lua, SQLite) must stay green with the new allocator, and allocator bugs are the hardest to bisect. Keep the naive allocator as a per-function fallback switch.
 - Not implemented and not needed by the corpus yet: jump tables for dense switches, `[2 x i64]` in phis, returning FP pairs. They fail loudly if they appear.

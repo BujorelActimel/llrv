@@ -100,3 +100,11 @@ Older entries in this file and in `measurements.md` name the scripts that were c
 **Rejected.** LLVM's choice, "upper bits undefined, extend at the uses that care" (compares, division, right shifts, casts, ABI boundaries): less code at -O0, but every lowering must know which uses care, which is the more error-prone rule while the backend is young.
 
 **Consequences.** Integer constants are materialized sign-extended from their width (`i1` true as 1, not -1). `zeroext` arguments and returns are masked at the ABI boundary regardless of the representation.
+
+## 2026-12-04: Benchmark board
+
+**Decision.** StarFive VisionFive 2 (youyeetoo "Kit6": board revision v1.3B, 4 GB LPDDR4, acrylic case with fan, 20 W USB-C PD supply), ordered 2026-12-04, instead of the Orange Pi RV2 named in CLAUDE.md.
+
+**Why.** JH7110 with four SiFive U74 cores (in-order, dual-issue, up to 1.5 GHz, RV64GC): in-order cores show code-quality differences clearly. Mainline Linux support and working `perf` counters, and a widely used reference board, which helps reproducibility. RV64GC runs our RV64IMD binaries unchanged. 4 GB is enough: nothing is compiled on the board.
+
+**Setup to do.** Wired Ethernet, fixed CPU frequency, the fan running (the SoC throttles above 85 C), benchmarks pinned to one core, binaries copied over SSH. Record the board revision, kernel and image version with every runtime result.
