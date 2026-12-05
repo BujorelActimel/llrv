@@ -91,3 +91,20 @@ Every entry: date, machine, build, input, command, result.
 - Change: everything a function needs during codegen (isel tables, MIR, allocator and frame rewrites, emit scratch) comes from one arena that is reset after the function is emitted; the object, symbols, fixups and the libcall cache use the module allocator.
 - `build/llrv sqlite3.ll -o sqlite3.o` (release, Apple M1 Pro, `/usr/bin/time -l`, 3 runs): peak RSS **75 MB** (before: 322 MB; parse alone: 48 MB). Total 143-158 ms (before: 153-163 ms). The object is byte-identical to before.
 - Remaining RSS above parsing: the 8 MB object and its growth (dynamic arrays double), symbols and fixups, and the arena block of the largest function (`sqlite3VdbeExec`). Revisit when M3 changes the size of MIR.
+
+## 2026-12-05: dynamic instruction counts (runtime PROXY), baseline before the register allocator
+
+- **Proxy, not performance**: executed guest instructions under qemu-riscv64 10.0.8 built with TCG plugins and qemu's `insn` plugin (Docker image, `tests/qemu/Dockerfile`). Ignores latencies, caches, branch prediction. Command: `make bench-insns` (runs the Lua and SQLite tests first). Lua and speedtest1 built from the same census `.ll` files by llrv (release, naive allocator), clang -O0 and clang -O1 (23.1.4); all three print the same output. "vs O1" = insns(clang -O1) / insns(x).
+
+| benchmark | clang -O1 | clang -O0 | llrv | -O0 vs O1 | llrv vs O1 |
+|---|---|---|---|---|---|
+| lua bintree | 789,943,181 | 1,255,315,750 | 11,536,272,143 | 62.9% | 6.8% |
+| lua fib | 44,100,646 | 83,179,466 | 1,430,830,181 | 53.0% | 3.1% |
+| lua mandel | 222,154,781 | 432,873,731 | 7,817,443,796 | 51.3% | 2.8% |
+| lua sieve | 109,230,905 | 233,897,515 | 3,763,566,684 | 46.7% | 2.9% |
+| lua strings | 143,737,129 | 209,759,732 | 1,166,868,843 | 68.5% | 12.3% |
+| speedtest1 (size 1, main) | 147,217,739 | 255,921,543 | 2,296,026,735 | 57.5% | 6.4% |
+
+- Geomean over the six: clang -O0 about 56%, llrv about 5% (the five Lua scripts alone: 55.9% and 4.6%).
+- Why llrv is far below clang -O0 (which also keeps values in memory): the naive allocator gives every virtual register its own 8-byte slot, so big functions get huge frames. `luaV_execute` (where the Lua benchmarks spend their time) has a 68 KB frame; almost every stack access is beyond the 12-bit offset range and costs `lui`+`addi`+`add`+`ld/sd` (about 55k of its 84k instructions are that sequence). The linear-scan allocator removes this at the root (values in registers, few small spill slots); this table is its baseline.
+- The earlier qemu wall-time ratios (2-6x) understated the gap: short runs are dominated by qemu start-up and translation.

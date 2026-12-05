@@ -9,6 +9,7 @@
 #   make roundtrip    parse + print the census corpus, checked with LLVM
 #   make bench-elf    ELF writer replay benchmark (ITERS=50)
 #   make bench-compile  compile time vs LLVM on the corpus (RUNS=5)
+#   make bench-insns  dynamic instruction counts vs clang -O0/-O1 (runtime PROXY)
 #   make gencases     regenerate the encoder test cases from llvm-mc
 #   make tools        build every tool (link, qemu, ...) into build/tools/
 #   make clean
@@ -33,9 +34,9 @@ SRC     := $(shell find src -name '*.odin')
 OBJ_SRC := $(wildcard src/obj/*.odin)
 RV_SRC  := $(wildcard src/target/rv64/*.odin)
 COMMON  := $(wildcard tools/common/*.odin)
-TOOLS   := link qemu smoke objtest emittest datatest lltest luatest sqlitetest roundtrip gencases elfbench compilebench
+TOOLS   := link qemu smoke objtest emittest datatest lltest luatest sqlitetest roundtrip gencases elfbench compilebench insncount
 
-.PHONY: all release debug tools test test-unit test-obj test-emit test-data test-ll test-lua test-sqlite test-smoke roundtrip bench-elf bench-compile gencases clean
+.PHONY: all release debug tools test test-unit test-obj test-emit test-data test-ll test-lua test-sqlite test-smoke roundtrip bench-elf bench-compile bench-insns gencases clean
 .SECONDEXPANSION:
 
 all: release
@@ -106,6 +107,10 @@ bench-elf: $(B)/tools/elfbench $(B)/elf_replay_bench
 # Runs the data test first: no benchmark numbers from a build that fails it.
 bench-compile: test-data $(B)/tools/compilebench $(B)/llrv
 	LLRV=$(B)/llrv $(B)/tools/compilebench $(RUNS)
+
+# Runs the program tests first: no numbers from a build that fails them.
+bench-insns: test-lua test-sqlite $(B)/tools/insncount $(B)/llrv
+	LLRV=$(B)/llrv $(B)/tools/insncount
 
 gencases: $(B)/tools/gencases
 	$(B)/tools/gencases

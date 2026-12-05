@@ -111,7 +111,7 @@ strip_times :: proc(s: string) -> string {
 		l := strings.trim_right_space(line)
 		if strings.has_suffix(l, "s") {
 			if i := strings.last_index_byte(l, ' '); i >= 0 {
-				l = l[:i]
+				l = strings.trim_right_space(l[:i]) // the padding depends on the timing's width
 			}
 		}
 		strings.write_string(&sb, l)

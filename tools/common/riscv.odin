@@ -7,6 +7,7 @@ package common
 import "core:fmt"
 import "core:os"
 import "core:slice"
+import "core:strconv"
 import "core:strings"
 
 // Flags for every clang compile of corpus-like code (CLAUDE.md section 3).
@@ -30,18 +31,28 @@ sysroot :: proc() -> string {
 	return env("SYSROOT", repo("census", "work", "sysroot"))
 }
 
-// Builds the llrv-qemu Docker image (tests/qemu/Dockerfile) if missing.
+// Builds the llrv-qemu Docker image (tests/qemu/Dockerfile) if it is missing
+// or the Dockerfile changed since the last build (build/qemu/image.stamp).
 ensure_image :: proc() {
-	if run({"docker", "image", "inspect", IMAGE}).ok {
+	@(static) checked: bool
+	if checked {
 		return
 	}
-	fmt.eprintln("building Docker image", IMAGE, "...")
+	checked = true
+	dockerfile := repo("tests", "qemu", "Dockerfile")
+	stamp := repo("build", "qemu", "image.stamp")
+	if run({"docker", "image", "inspect", IMAGE}).ok && !older(stamp, dockerfile) {
+		return
+	}
+	fmt.eprintln("building Docker image", IMAGE, "(this can take several minutes)...")
 	r := run({"docker", "build", "-q", "-t", IMAGE, repo("tests", "qemu")})
 	if !r.ok {
 		fmt.eprintln("docker build failed (is the Docker daemon running?)")
 		show(r.stderr, 20)
 		die("")
 	}
+	mkdir(repo("build", "qemu"))
+	write_text(stamp, "built\n")
 }
 
 // libgcc.a for riscv64 (binary128 helpers for musl's printf), copied once
@@ -103,7 +114,7 @@ link :: proc(out: string, objs: []string) {
 // The repository and the executable's directory are mounted at their host
 // paths and the working directory is kept when it is inside one of them, so
 // paths in arguments keep working.
-qemu_command :: proc(exe: string, args: []string, interactive: bool) -> []string {
+qemu_command :: proc(exe: string, args: []string, interactive: bool, emulator: []string = {"qemu-riscv64"}) -> []string {
 	ensure_image()
 	exe_abs := absolute(exe)
 	exe_dir := dir_of(exe_abs)
@@ -122,7 +133,9 @@ qemu_command :: proc(exe: string, args: []string, interactive: bool) -> []string
 	if cwd == r || strings.has_prefix(cwd, cat(r, "/")) || strings.has_prefix(cwd, exe_dir) {
 		wd = cwd
 	}
-	append(&cmd, "-w", wd, IMAGE, "qemu-riscv64", exe_abs)
+	append(&cmd, "-w", wd, IMAGE)
+	append(&cmd, ..emulator)
+	append(&cmd, exe_abs)
 	append(&cmd, ..args)
 	return cmd[:]
 }
@@ -135,6 +148,35 @@ qemu_run :: proc(exe: string, args: []string = nil) -> Result {
 // Runs under qemu with this process's stdin/stdout/stderr; returns the exit code.
 qemu_run_inherit :: proc(exe: string, args: []string) -> int {
 	return run_inherit(qemu_command(exe, args, true))
+}
+
+// Runs under the plugin-enabled qemu with the instruction-count plugin and
+// returns the result plus the number of guest instructions executed
+// (-1 if the plugin reported none). The plugin writes to qemu's log, which
+// needs -d plugin; its "cpu 0 insns: N" / "total insns: N" lines are
+// removed from stderr.
+qemu_count :: proc(exe: string, args: []string = nil) -> (Result, i64) {
+	r := run(qemu_command(exe, args, false, {"qemu-riscv64-plugins", "-d", "plugin", "-plugin", "/usr/local/lib/libinsn.so"}))
+	n: i64 = -1
+	kept := strings.builder_make()
+	for line in strings.split_lines(r.stderr) {
+		if strings.has_prefix(line, "total insns: ") {
+			v, ok := strconv.parse_i64(strings.trim_space(line[len("total insns: "):]))
+			if ok {
+				n = v
+			}
+			continue
+		}
+		if strings.contains(line, " insns: ") {
+			continue // per-cpu line
+		}
+		if line != "" {
+			strings.write_string(&kept, line)
+			strings.write_byte(&kept, '\n')
+		}
+	}
+	r.stderr = strings.to_string(kept)
+	return r, n
 }
 
 dir_of :: proc(p: string) -> string {
