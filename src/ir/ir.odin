@@ -256,6 +256,8 @@ Const_Kind :: enum u8 {
 	Float,      // val = f64 bits (also for float)
 	Null,
 	Zero,       // zeroinitializer
+	Undef,      // undef: any value of the type (produced by LLVM's mem2reg for
+	            // a variable read before it is written)
 	Str,        // c"...": bytes[first:first+n]
 	Array,      // const_ops[first:first+n]
 	Struct,     // const_ops[first:first+n]
@@ -292,6 +294,7 @@ Module :: struct {
 	float_consts: map[[2]u64]Value,
 	null_consts:  map[Type_Id]Value,
 	zero_consts:  map[Type_Id]Value,
+	undef_consts: map[Type_Id]Value,
 	// globals and functions
 	globals:      [dynamic]Global,
 	// Global variables in definition order (m.globals is in order of first
@@ -356,6 +359,15 @@ const_zero :: proc(m: ^Module, t: Type_Id) -> Value {
 	}
 	v := add_const(m, Const{kind = .Zero, type = t})
 	m.zero_consts[t] = v
+	return v
+}
+
+const_undef :: proc(m: ^Module, t: Type_Id) -> Value {
+	if v, ok := m.undef_consts[t]; ok {
+		return v
+	}
+	v := add_const(m, Const{kind = .Undef, type = t})
+	m.undef_consts[t] = v
 	return v
 }
 

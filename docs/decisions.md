@@ -108,3 +108,13 @@ Older entries in this file and in `measurements.md` name the scripts that were c
 **Why.** JH7110 with four SiFive U74 cores (in-order, dual-issue, up to 1.5 GHz, RV64GC): in-order cores show code-quality differences clearly. Mainline Linux support and working `perf` counters, and a widely used reference board, which helps reproducibility. RV64GC runs our RV64IMD binaries unchanged. 4 GB is enough: nothing is compiled on the board.
 
 **Setup to do.** Wired Ethernet, fixed CPU frequency, the fan running (the SoC throttles above 85 C), benchmarks pinned to one core, binaries copied over SSH. Record the board revision, kernel and image version with every runtime result.
+
+## 2026-12-05: `undef` accepted (scope change)
+
+**Decision.** The parser accepts `undef` constants (`ir.Const_Kind.Undef`, interned per type). The printer writes them back as `undef`; isel and the data layout use zero, which is one valid value of `undef`; for the `.bss` choice an `undef` initializer counts as zero, like LLVM's `isNullOrUndef`. `poison` is still rejected.
+
+**Why.** The census found no `undef` in clang's unoptimized IR, but LLVM's mem2reg introduces it for variables read before they are written (419 uses in 17 of the 36 corpus files; nothing else in its output is outside our subset). Accepting it lets the register allocator be developed and measured on SSA input (`opt -passes=mem2reg`) before llrv's own mem2reg exists, and our own mem2reg will need it for the same reason.
+
+**Checked.** All 36 corpus files after `opt -passes=mem2reg` compile, round-trip exactly (`make roundtrip CORPUS=build/m2r`), and the program tests pass on them: `make test-ll test-lua test-sqlite LLVM_PREPASS=mem2reg` (identical `speedtest1 --verify` hash).
+
+**Consequence.** `LLVM_PREPASS=<opt pipeline>` (Makefile, tools/common `llrv_cmd`) runs the program tests on opt-processed input; the clang reference still compiles the original `.ll`.

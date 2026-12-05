@@ -677,8 +677,11 @@ parse_const :: proc(p: ^Parser, ty: Type_Id) -> Value {
 		case "zeroinitializer":
 			next(p)
 			return const_zero(m, ty)
-		case "undef", "poison":
-			fail(p, pos, "'%s' is not supported", s)
+		case "undef":
+			next(p)
+			return const_undef(m, ty)
+		case "poison":
+			fail(p, pos, "'poison' is not supported")
 		case "getelementptr":
 			return parse_const_gep(p)
 		case "inttoptr", "ptrtoint":

@@ -101,7 +101,8 @@ const_of :: proc(m: ^ir.Module, v: ir.Value) -> ^ir.Const {
 	return &m.consts[ir.value_index(v)]
 }
 
-// LLVM's Constant::isNullValue: all bits zero (not -0.0, not an address).
+// All bits zero (not -0.0, not an address), or undef: LLVM's isNullOrUndef,
+// which decides whether a writable global goes to .bss.
 @(private)
 const_is_null :: proc(m: ^ir.Module, v: ir.Value) -> bool {
 	c := const_of(m, v)
@@ -111,7 +112,7 @@ const_is_null :: proc(m: ^ir.Module, v: ir.Value) -> bool {
 	switch c.kind {
 	case .Int, .Float:
 		return c.val == 0
-	case .Null, .Zero:
+	case .Null, .Zero, .Undef:
 		return true
 	case .Str:
 		for b in ir.const_bytes(m, c) {
@@ -152,7 +153,7 @@ needs_relocation :: proc(m: ^ir.Module, v: ir.Value) -> bool {
 				return true
 			}
 		}
-	case .Int, .Float, .Null, .Zero, .Str:
+	case .Int, .Float, .Null, .Zero, .Undef, .Str:
 	}
 	return false
 }
@@ -235,7 +236,7 @@ write_const :: proc(cg: ^Codegen, sec: obj.Section_Id, v: ir.Value, t: ir.Type_I
 		} else {
 			write_le(o, sec, c.val, 8)
 		}
-	case .Null, .Zero:
+	case .Null, .Zero, .Undef: // undef: any value; zeros, as llc writes
 		write_zeros(o, sec, ty.size)
 	case .Str:
 		obj.append_bytes(o, sec, ir.const_bytes(m, c))

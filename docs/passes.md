@@ -76,6 +76,8 @@ build/llrv-debug x.ll -passes=mypass --emit-ll -o out.ll
   make test-ll test-lua test-sqlite LLRV_FLAGS="-passes=mypass"
   ```
 
+- `LLVM_PREPASS=<opt pipeline>` runs LLVM's `opt` on the inputs first, e.g. `LLVM_PREPASS=mem2reg` to compare your later passes against LLVM's mem2reg output, or to test the backend on SSA input.
+
 ## Measuring a pass
 
 - `-pass-stats`: runs, changes, skips, time and counters per pass.

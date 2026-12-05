@@ -155,7 +155,7 @@ use :: proc(s: ^Isel, v: ir.Value) -> Reg {
 			r := new_vreg(s.mf, .Int)
 			push(s.mf, mk_li(r, val))
 			return r
-		case .Null, .Zero:
+		case .Null, .Zero, .Undef: // undef may be any value: zero is one
 			if ir.is_fp(m, c.type) {
 				r := new_vreg(s.mf, .Fp)
 				push(s.mf, mk_r1(.Fmv_D_X if c.type == ir.T_DOUBLE else .Fmv_W_X, r, ZERO))
@@ -213,7 +213,7 @@ use_pair :: proc(s: ^Isel, v: ir.Value) -> (lo, hi: Reg) {
 		return s.args[idx], s.args_hi[idx]
 	case .Const:
 		c := &s.m.consts[idx]
-		if c.kind == .Zero {
+		if c.kind == .Zero || c.kind == .Undef {
 			lo, hi = new_vreg(s.mf, .Int), new_vreg(s.mf, .Int)
 			push(s.mf, mk_li(lo, 0))
 			push(s.mf, mk_li(hi, 0))

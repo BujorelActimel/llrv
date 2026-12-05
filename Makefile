@@ -25,6 +25,9 @@ ITERS   ?= 50
 RUNS    ?= 5
 LLRV_FLAGS ?=
 export LLRV_FLAGS
+# opt pipeline run on the inputs of test-ll/lua/sqlite first (e.g. mem2reg)
+LLVM_PREPASS ?=
+export LLVM_PREPASS
 
 SRC     := $(shell find src -name '*.odin')
 OBJ_SRC := $(wildcard src/obj/*.odin)

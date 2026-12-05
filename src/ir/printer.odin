@@ -178,6 +178,8 @@ print_const :: proc(pr: ^Printer, ci: u32) {
 		strings.write_string(b, "null")
 	case .Zero:
 		strings.write_string(b, "zeroinitializer")
+	case .Undef:
+		strings.write_string(b, "undef")
 	case .Str:
 		strings.write_string(b, "c\"")
 		for ch in const_bytes(m, c) {

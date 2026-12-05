@@ -88,9 +88,24 @@ diff_files :: proc(a, b: string) -> string {
 // The llrv command line for compiling `ll` to `o`, with any extra flags from
 // LLRV_FLAGS (space-separated, e.g. "-passes=mem2reg -verify-each"), so the
 // program tests can run with a pass pipeline.
+//
+// With LLVM_PREPASS set (an opt pipeline, e.g. "mem2reg"), the input first
+// goes through `opt -passes=<LLVM_PREPASS>` and llrv compiles the result:
+// this tests the backend on SSA input before llrv's own passes exist. The
+// reference build still compiles the original file.
 llrv_cmd :: proc(llrv, ll, o: string) -> []string {
+	input := ll
+	if pre := env("LLVM_PREPASS", ""); pre != "" {
+		dir := repo("build", "prepass")
+		mkdir(dir)
+		input = path(dir, cat(stem_of(ll), ".ll"))
+		r := run({env("OPT", "opt"), cat("-passes=", pre), "-S", ll, "-o", input})
+		if !r.ok {
+			die("opt -passes=%s failed on %s:\n%s", pre, ll, head(r.stderr, 5))
+		}
+	}
 	cmd: [dynamic]string
-	append(&cmd, llrv, ll, "-o", o)
+	append(&cmd, llrv, input, "-o", o)
 	for f in strings.fields(env("LLRV_FLAGS", "")) {
 		append(&cmd, f)
 	}
