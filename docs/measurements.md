@@ -108,3 +108,23 @@ Every entry: date, machine, build, input, command, result.
 - Geomean over the six: clang -O0 about 56%, llrv about 5% (the five Lua scripts alone: 55.9% and 4.6%).
 - Why llrv is far below clang -O0 (which also keeps values in memory): the naive allocator gives every virtual register its own 8-byte slot, so big functions get huge frames. `luaV_execute` (where the Lua benchmarks spend their time) has a 68 KB frame; almost every stack access is beyond the 12-bit offset range and costs `lui`+`addi`+`add`+`ld/sd` (about 55k of its 84k instructions are that sequence). The linear-scan allocator removes this at the root (values in registers, few small spill slots); this table is its baseline.
 - The earlier qemu wall-time ratios (2-6x) understated the gap: short runs are dominated by qemu start-up and translation.
+
+## 2026-12-05: first linear-scan register allocator
+
+- Allocator: `src/target/rv64/ra_linear.odin` (one interval per virtual register, no splitting; spill the interval that ends last; callee-saved registers for intervals that cross calls; a0-a7/fa0-fa7 not allocated; `-regalloc=naive` keeps the old one). Checked by `check_allocation` (debug builds) on all tests, Lua and SQLite, on clang's unoptimized IR and on `opt -passes=mem2reg` output.
+- Instruction proxy (`insncount`, same method as the baseline entry; "vs O1" = insns(-O1) / insns(llrv)):
+
+| benchmark | naive | linear, unoptimized IR | linear, LLVM mem2reg input |
+|---|---|---|---|
+| lua bintree | 6.8% | 28.6% | 11.8% |
+| lua fib | 3.1% | 17.3% | 5.2% |
+| lua mandel | 2.8% | 18.0% | 4.0% |
+| lua sieve | 2.9% | 16.0% | 5.4% |
+| lua strings | 12.3% | 38.1% | 26.2% |
+| speedtest1 | 6.4% | 25.6% | 29.1% |
+| geomean | about 5% | **22.7%** | 10.0% |
+
+  (clang -O0: 56.2% geomean.)
+- Why SSA input is worse for Lua: in `luaV_execute`, many values stay live across the VM loop; one interval per value without splitting spills them whole, every use reloads and every definition stores, and the frame grows to 9.9 KB, so about 3,100 accesses need the `lui`+`addi`+`add` sequence for large offsets (33k instructions vs 18k on unoptimized input). Next: spill cost (uses, loop depth) instead of "ends last", live-range splitting, spill slot sharing and hot slots near sp, allocating a0-a7/fa0-fa7.
+- Compile time, `build/llrv sqlite3.ll -o x.o -time` (release, Apple M1 Pro, 3 runs): total 157-184 ms (naive: 141 ms); regalloc 72-74 ms (naive: 12 ms), frame 3.5 ms and emit 13 ms (naive: 16 and 45 ms; less code). Liveness uses per-block bitsets over all virtual registers, likely the main cost in `sqlite3VdbeExec`; profile before optimizing.
+- Output: sqlite3 `.text` 1.8 MB (naive 7.5 MB; clang -O1 1.0 MB). Peak RSS 71 MB.

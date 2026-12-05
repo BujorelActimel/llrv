@@ -202,6 +202,9 @@ MFunction :: struct {
 	// Variadic functions: bytes at the top of the frame where a<n>-a7 are
 	// saved, directly below the incoming stack arguments (set by isel).
 	va_save_bytes: i64,
+	// Calls a returns_twice function (setjmp): values must stay in memory,
+	// so the function keeps the naive allocator.
+	returns_twice: bool,
 }
 
 new_vreg :: proc(f: ^MFunction, class: Reg_Class) -> Reg {

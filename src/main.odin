@@ -25,6 +25,9 @@ options:
   --verify        run the IR verifier (default in debug builds)
   --no-verify     do not run the IR verifier
   -time           print phase timings to stderr (with one line per pass)
+  -regalloc=<k>   register allocator: linear (default) or naive
+  -naive-funcs=<list>  functions that keep the naive allocator (bisecting)
+  -check-regalloc run the allocation checker (default in debug builds)
 
 middle-end (docs/passes.md):
   -passes=<list>        run these passes / presets, comma-separated
@@ -74,6 +77,7 @@ main :: proc() {
 	popts := opt.DEFAULT_OPTIONS
 	popts.verify_each = ODIN_DEBUG
 	pass_stats := false
+	cg_opts := rv64.Codegen_Options{check = ODIN_DEBUG}
 	list := proc(v: string) -> []string {
 		out: [dynamic]string
 		for x in strings.split(v, ",") {
@@ -113,6 +117,7 @@ main :: proc() {
 		case "-verify-each":     popts.verify_each = true
 		case "-print-after-all": popts.print_after_all = true
 		case "-pass-stats":      pass_stats = true
+		case "-check-regalloc":  cg_opts.check = true
 		case "-h", "--help":
 			fmt.print(USAGE)
 			return
@@ -123,6 +128,13 @@ main :: proc() {
 				case "-disable-pass": popts.disabled = list(v)
 				case "-print-after":  popts.print_after = list(v)
 				case "-pass-funcs":   popts.only_funcs = list(v)
+				case "-naive-funcs":  cg_opts.naive_funcs = list(v)
+				case "-regalloc":
+					switch v {
+					case "linear": cg_opts.regalloc = .Linear
+					case "naive":  cg_opts.regalloc = .Naive
+					case: die("llrv: -regalloc must be linear or naive")
+					}
 				case "-opt-bisect-limit":
 					n, nok := strconv.parse_int(v)
 					if !nok {
@@ -202,7 +214,8 @@ main :: proc() {
 	}
 
 	if emit_asm || (!emit_ll && output != "") {
-		res := rv64.compile_module(m, {emit_asm = emit_asm})
+		cg_opts.emit_asm = emit_asm
+		res := rv64.compile_module(m, cg_opts)
 		lap(&phases, "codegen", &t)
 		for ms, p in res.ms {
 			// breakdown of "codegen", not added to the total

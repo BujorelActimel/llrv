@@ -40,7 +40,15 @@ Codegen_Phase :: enum {
 	Emit,
 }
 
+Regalloc_Kind :: enum u8 {
+	Linear, // ra_linear.odin
+	Naive,  // ra_naive.odin: every value in a stack slot
+}
+
 Codegen_Options :: struct {
+	regalloc:    Regalloc_Kind,
+	naive_funcs: []string, // functions that keep the naive allocator (bisecting)
+	check:       bool,     // run the allocation checker (debug builds)
 	// Collect the final MIR of every function (physical registers, frame
 	// resolved) as assembly text, for --emit-asm. Debugging aid: data is
 	// not included.
@@ -51,6 +59,7 @@ Codegen_Result :: struct {
 	object: obj.Object,
 	asm_text: string,
 	ms:     [Codegen_Phase]f64,
+	ra:     Regalloc_Stats, // totals over all functions (linear allocator)
 }
 
 // Reports unsupported input and stops. Code generation never skips
@@ -103,7 +112,18 @@ compile_module :: proc(m: ^ir.Module, opts: Codegen_Options = {}) -> Codegen_Res
 		context.temp_allocator = context.allocator
 		mf := isel_function(&cg, &f, u32(i))
 		lap(&res, .Isel, &t)
-		regalloc_naive(mf)
+		naive := opts.regalloc == .Naive || mf.returns_twice
+		for n in opts.naive_funcs {
+			naive ||= n == mf.name
+		}
+		if naive {
+			regalloc_naive(mf)
+		} else {
+			st := regalloc_linear(mf, opts.check)
+			res.ra.intervals += st.intervals
+			res.ra.spilled += st.spilled
+			res.ra.moves_removed += st.moves_removed
+		}
 		lap(&res, .Regalloc, &t)
 		lower_frame(mf)
 		lap(&res, .Frame, &t)

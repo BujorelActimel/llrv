@@ -575,6 +575,9 @@ select_call :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
 	f := s.f
 	callee := ir.call_callee(f, inst)
 	fnty := ir.call_func_type(inst)
+	if .Returns_Twice in inst.flags {
+		s.mf.returns_twice = true
+	}
 	args := ir.call_args(f, inst)
 	n_fixed := len(ir.type_members(m, fnty))
 	ret_t := m.types[fnty].elem
