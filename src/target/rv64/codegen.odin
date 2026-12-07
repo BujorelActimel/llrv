@@ -35,6 +35,7 @@ Codegen :: struct {
 Codegen_Phase :: enum {
 	Data,
 	Isel,
+	Peephole,
 	Regalloc,
 	Frame,
 	Emit,
@@ -53,6 +54,7 @@ Codegen_Options :: struct {
 	// resolved) as assembly text, for --emit-asm. Debugging aid: data is
 	// not included.
 	emit_asm: bool,
+	no_ext_elim: bool, // skip extension elimination (ext_elim.odin)
 }
 
 Codegen_Result :: struct {
@@ -60,6 +62,7 @@ Codegen_Result :: struct {
 	asm_text: string,
 	ms:     [Codegen_Phase]f64,
 	ra:     Regalloc_Stats, // totals over all functions (linear allocator)
+	ext:    Ext_Elim_Stats,
 }
 
 // Reports unsupported input and stops. Code generation never skips
@@ -112,6 +115,12 @@ compile_module :: proc(m: ^ir.Module, opts: Codegen_Options = {}) -> Codegen_Res
 		context.temp_allocator = context.allocator
 		mf := isel_function(&cg, &f, u32(i))
 		lap(&res, .Isel, &t)
+		if !opts.no_ext_elim {
+			st := ext_elim(mf)
+			res.ext.rewritten += st.rewritten
+			res.ext.deleted += st.deleted
+		}
+		lap(&res, .Peephole, &t)
 		naive := opts.regalloc == .Naive || mf.returns_twice
 		for n in opts.naive_funcs {
 			naive ||= n == mf.name

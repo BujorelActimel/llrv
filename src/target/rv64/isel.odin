@@ -50,6 +50,7 @@ Isel :: struct {
 	fold_to:    []ir.Value,
 	fold_inv:   []bool,
 	skip:       []bool,
+	zext_load:  []bool, // integer load whose only use is a zext: lbu / lhu / lwu
 	alloca_obj: []u32,  // frame object of each alloca
 }
 
@@ -79,6 +80,7 @@ analyze_uses :: proc(s: ^Isel) {
 	}
 	s.fold_inv = make([]bool, n, context.temp_allocator)
 	s.skip = make([]bool, n, context.temp_allocator)
+	s.zext_load = make([]bool, n, context.temp_allocator)
 	Use :: struct {
 		def:  u32,
 		user: u32,
@@ -158,6 +160,16 @@ analyze_uses :: proc(s: ^Isel) {
 			s.fused_cmp[u.def] = false
 		}
 	}
+	// a narrow load used only by a zext loads zero-extended
+	for u in uses {
+		if f.insts[u.user].op == .ZExt && f.insts[u.def].op == .Load && count[u.def] == 1 {
+			ty := m.types[f.insts[u.def].type]
+			if ty.kind == .Int && (ty.width == 8 || ty.width == 16 || ty.width == 32) {
+				s.zext_load[u.def] = true
+			}
+		}
+	}
+
 	// branch on `icmp eq/ne (zext/sext i1 %x), 0`: look through to %x
 	// (what clang emits around __builtin_expect, whose call the parser drops)
 	same_block_single :: proc(f: ^ir.Function, count: []u32, v: ir.Value, block: u32) -> (u32, bool) {
@@ -708,6 +720,13 @@ select_load :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
 		return
 	}
 	op, _ := mem_ops(s, inst.type)
+	if s.zext_load[ii] {
+		#partial switch op {
+		case .Lb: op = .Lbu
+		case .Lh: op = .Lhu
+		case .Lw: op = .Lwu
+		}
+	}
 	mem_access(s, op, s.vreg_of[ii], a, 0, false)
 }
 
@@ -768,7 +787,17 @@ classify_args :: proc(m: ^ir.Module, types: []ir.Type_Id, n_fixed: int) -> (locs
 // (i32 is also sign-extended by the ABI, but re-extending is one addiw).
 normalize :: proc(s: ^Isel, r: Reg, t: ir.Type_Id, attrs: ir.Param_Attrs) -> Reg {
 	ty := s.m.types[t]
-	if ty.kind != .Int || ty.width >= 64 || .Signext in attrs {
+	if ty.kind != .Int || ty.width >= 64 {
+		return r
+	}
+	if is_virtual(r) && ty.width > 1 {
+		if .Signext in attrs {
+			append(&s.mf.known_ext, Known_Ext{r, Ext{64, u8(ty.width)}})
+		} else if .Zeroext in attrs && ty.width < 32 {
+			append(&s.mf.known_ext, Known_Ext{r, Ext{u8(ty.width), u8(ty.width + 1)}})
+		}
+	}
+	if .Signext in attrs {
 		return r
 	}
 	return sign_extend(s, r, ty.width)
@@ -1233,7 +1262,9 @@ select_int_cast :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
 			push(s.mf, mk_r(.Sub, res, ZERO, r)) // 0 or 1 -> 0 or -1
 		}
 	case .ZExt:
-		if from > 1 && from < 64 {
+		x := inst.ops[0]
+		loaded := ir.value_tag(x) == .Inst && s.zext_load[ir.value_index(x)] // already zero-extended
+		if from > 1 && from < 64 && !loaded {
 			res = zero_extend(s, r, from)
 		}
 	}
@@ -1340,6 +1371,16 @@ select_int_binary_imm :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst, width: u32) -> 
 		}
 	} else if !fits_signed(k, 12) {
 		return false
+	}
+	// (x >> c) & m with every bit the shift can leave inside m: no and
+	if op == .And && ir.value_tag(x) == .Inst && width <= 64 {
+		sh := &s.f.insts[ir.value_index(x)]
+		if c, cok := const_imm(s, sh.ops[1]); sh.op == .LShr && cok && c > 0 && c < i64(width) {
+			left := (u64(1) << (u64(width) - u64(c))) - 1
+			if u64(k) & left == left {
+				k = -1
+			}
+		}
 	}
 	// identities: x + 0, x | 0, x ^ 0, x << 0, x >> 0, x & -1
 	if (k == 0 && op != .And) || (k == -1 && op == .And) {

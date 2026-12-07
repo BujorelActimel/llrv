@@ -28,6 +28,7 @@ options:
   -regalloc=<k>   register allocator: linear (default) or naive
   -naive-funcs=<list>  functions that keep the naive allocator (bisecting)
   -check-regalloc run the allocation checker (default in debug builds)
+  -no-ext-elim    skip machine extension elimination
 
 middle-end (docs/passes.md):
   -passes=<list>        run these passes / presets, comma-separated
@@ -118,6 +119,7 @@ main :: proc() {
 		case "-print-after-all": popts.print_after_all = true
 		case "-pass-stats":      pass_stats = true
 		case "-check-regalloc":  cg_opts.check = true
+		case "-no-ext-elim":     cg_opts.no_ext_elim = true
 		case "-h", "--help":
 			fmt.print(USAGE)
 			return

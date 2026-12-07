@@ -196,6 +196,11 @@ Frame_Object :: struct {
 	in_offset: i64,
 }
 
+Known_Ext :: struct {
+	reg: Reg,
+	ext: Ext,
+}
+
 MFunction :: struct {
 	name:       string,
 	sym:        obj.Symbol_Id,
@@ -205,6 +210,9 @@ MFunction :: struct {
 	vreg_class: [dynamic]Reg_Class,
 	frame:      [dynamic]Frame_Object,
 	calls:      [dynamic]Call_Info,
+	// Extension facts isel knows from the ABI (signext / zeroext values
+	// received in registers), for ext_elim.
+	known_ext:  [dynamic]Known_Ext,
 	jump_tables: [dynamic]Jump_Table,
 	cur_block:  u32,
 	frame_size: i64, // set by lower_frame

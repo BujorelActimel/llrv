@@ -207,3 +207,11 @@ Every entry: date, machine, build, input, command, result.
 | + branch through `icmp ne (ext i1 x), 0`; identity ops (`x >> 0`) as copies; copies between single-definition registers coalesced even where both are live | **79.8%** | **85.6%** | 83.7% | 79.4% | 72.5% |
 
 - Unoptimized input: 52.5% -> 55.2% -> 55.3% geomean (speedtest1 56.7%).
+
+| step (SSA input, continued) | geomean | share of LLVM backend | lua fib | mandel | speedtest1 |
+|---|---|---|---|---|---|
+| + `lbu`/`lhu`/`lwu` for loads used only by a zext; `(x >> c) & m` without the and when the shift leaves only bits of m | 83.3% | 89.3% | 86.3% | 84.4% | 76.9% |
+| + extension elimination on MIR (`ext_elim.odin`: known zero/sign-extension per single-def register, ABI `signext`/`zeroext` facts, narrow stores read through extensions) | **84.1%** | **90.2%** | 87.3% | 84.4% | 78.8% |
+
+- Unoptimized input after these: speedtest1 61.1% (from 56.7%).
+- Extension elimination: static speedtest1 binary 229,428 -> about 226,000 instructions; excess extension instructions against LLVM's backend (andi 255, slli/srai/srli by 32/48/56) about 6,500 -> about 4,000. Cost 6 ms of 150 on sqlite3.ll (new `peephole` phase in `-time`); switch: `-no-ext-elim`.
