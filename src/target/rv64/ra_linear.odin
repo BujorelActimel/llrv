@@ -334,14 +334,29 @@ regalloc_linear :: proc(f: ^MFunction, check: bool, coalesce := true) -> Regallo
 			}
 		}
 		slice.stable_sort_by(copies[:], proc(a, b: Copy) -> bool { return a.w > b.w })
+		// definitions per register: a copy between two registers defined
+		// once each holds the same value as its source for as long as both
+		// live, so they may share a register even where both are live
+		// (phi registers, defined on every incoming edge, may not)
+		defs := make([]u32, nv, context.temp_allocator)
+		for &inst in f.insts {
+			if d := operands(&inst).def; is_virtual(d) {
+				defs[vidx(d)] += 1
+			}
+		}
 		for c in copies {
 			x, y := vidx(find(rep, c.d)), vidx(find(rep, c.s))
-			if x == y || len(vr[x]) == 0 || len(vr[y]) == 0 || intersect_lists(vr[x], vr[y]) {
+			if x == y || len(vr[x]) == 0 || len(vr[y]) == 0 {
 				continue
 			}
-			vr[x] = merge_lists(vr[x], vr[y])
+			same_value := defs[x] == 1 && defs[y] == 1
+			if !same_value && intersect_lists(vr[x], vr[y]) {
+				continue
+			}
+			vr[x] = union_lists(vr[x], vr[y])
 			vr[y] = nil
 			weight[x] += weight[y]
+			defs[x] = defs[x] + defs[y] - 1 // the copy becomes `mv r, r`
 			rep[y] = VREG_BASE + Reg(x)
 			stats.coalesced += 1
 		}
@@ -936,10 +951,10 @@ intersect_lists :: proc(a, b: []Range) -> bool {
 	return false
 }
 
-// The union of two non-intersecting sorted range lists, merging ranges that
+// The union of two sorted range lists, merging ranges that overlap or
 // touch.
 @(private)
-merge_lists :: proc(a, b: []Range) -> []Range {
+union_lists :: proc(a, b: []Range) -> []Range {
 	out := make([dynamic]Range, 0, len(a) + len(b), context.temp_allocator)
 	i, j := 0, 0
 	for i < len(a) || j < len(b) {

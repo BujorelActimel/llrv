@@ -174,3 +174,36 @@ Every entry: date, machine, build, input, command, result.
 - Switches were a linear `li`+`beq` chain: Lua's 83-way opcode dispatch cost about 40 compares per bytecode. Jump table form as LLVM's: 8-byte absolute block addresses in `.rodata` (`R_RISCV_64` against the function symbol), `auipc`+`addi`, `ld`, `jr`.
 - Compile time, `sqlite3.ll` (release, M1 Pro, 4 runs): total 156-185 ms unoptimized, 140-147 ms SSA input; regalloc about 64 ms on both. sqlite3 `.text` on SSA input: 928 KB (clang -O1: 1.0 MB, which also inlines).
 - The DFS loop depths give no measurable gain; kept because the layout-order estimate counted every split edge and switch-tree block (placed after the IR blocks) as a loop.
+
+## 2026-12-07: compile time, whole corpus (`make bench-compile`)
+
+- Every corpus `.ll` to `.o`, minimum of 5 runs, Apple M1 Pro (not quiet; process start-up 24 ms for llrv, 40 ms for clang, subtracted per file in the net numbers). llrv has no middle-end passes: this is a backend-only compiler against LLVM's full pipeline.
+
+| net of start-up | Lua (33 files) | SQLite (3 files) | sqlite3.ll |
+|---|---|---|---|
+| llrv | 249 ms | 253 ms | 175 ms |
+| llrv, mem2reg input (opt not timed) | 143 ms | 207 ms | 148 ms |
+| clang -O0 -c | 528 ms | 1,183 ms | 913 ms |
+| clang -O1 -c | 1,372 ms | 6,289 ms | 5,249 ms |
+| speedup vs clang -O1 | 5.5x | 24.8x | 30.0x |
+
+- Wall time without subtracting start-up: Lua 1,042 vs 2,761 ms (2.7x); start-up dominates the small Lua files on this machine.
+- llrv phases on sqlite3.ll: parse 49, isel 22, regalloc 68, frame 4, emit 8 ms. Peak memory: llrv 65 MB, clang -O1 360 MB.
+- Budget left for the middle-end at 5x on sqlite3.ll: about 850 ms.
+
+## 2026-12-07: qemu wall time (not a performance result)
+
+- One ad hoc run, best of 5 inside one container, M1 Pro host: geomean share of clang -O1 speed: LLVM backend on mem2reg input 84.5%, clang -O0 73.6%, llrv unoptimized input 71.7%, llrv mem2reg input 60.0%. The order contradicts the instruction counts (mandel: llrv on mem2reg input executes 29% fewer instructions than on unoptimized input but takes 76% longer under qemu), so qemu weights instruction kinds very differently from a count. Not used for any decision; the board decides.
+
+## 2026-12-07: backend gap, per-function profile
+
+- New: `tools/insnprof` with a qemu block-count plugin (`tests/qemu/tbprof.c`): executed instructions per function for llrv and LLVM's backend on the same mem2reg input, ranked by difference.
+- First profile: small constant-size `memcpy` was 39-42% of the gap on the Lua benchmarks (LLVM expands them inline; we called musl), the rest mostly inside `luaV_execute` / `sqlite3VdbeExec`. In the Lua dispatch, 18 instructions per bytecode against LLVM's 14.
+
+| step (SSA input) | geomean | share of LLVM backend | lua fib | mandel | speedtest1 |
+|---|---|---|---|---|---|
+| allocator round 3 | 71.5% | 76.7% | 68.3% | 73.8% | 71.2% |
+| + memcpy/memmove/memset of constant size inline (<= 8 accesses, width from `align`) | 77.9% | 83.6% | 79.8% | 76.3% | 72.3% |
+| + branch through `icmp ne (ext i1 x), 0`; identity ops (`x >> 0`) as copies; copies between single-definition registers coalesced even where both are live | **79.8%** | **85.6%** | 83.7% | 79.4% | 72.5% |
+
+- Unoptimized input: 52.5% -> 55.2% -> 55.3% geomean (speedtest1 56.7%).

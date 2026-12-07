@@ -43,6 +43,13 @@ Isel :: struct {
 	addr_only:  []bool, // alloca / constant GEP used only as a load/store address
 	gep_off:    []i64,  // constant offset of a GEP candidate
 	fused_cmp:  []bool, // icmp used only by its block's conditional branch
+	// A fused `icmp eq/ne (zext/sext i1 %x), 0` branches on %x instead:
+	// fold_to[icmp] = %x (an icmp itself fused, or a value tested against
+	// zero), fold_inv[icmp] = the eq form (branch when %x is false). The
+	// extension is then not emitted (skip).
+	fold_to:    []ir.Value,
+	fold_inv:   []bool,
+	skip:       []bool,
 	alloca_obj: []u32,  // frame object of each alloca
 }
 
@@ -66,6 +73,12 @@ analyze_uses :: proc(s: ^Isel) {
 	s.gep_off = make([]i64, n, context.temp_allocator)
 	s.fused_cmp = make([]bool, n, context.temp_allocator)
 	s.alloca_obj = make([]u32, n, context.temp_allocator)
+	s.fold_to = make([]ir.Value, n, context.temp_allocator)
+	for &v in s.fold_to {
+		v = ir.NONE
+	}
+	s.fold_inv = make([]bool, n, context.temp_allocator)
+	s.skip = make([]bool, n, context.temp_allocator)
 	Use :: struct {
 		def:  u32,
 		user: u32,
@@ -104,8 +117,16 @@ analyze_uses :: proc(s: ^Isel) {
 				note(&uses, count, ir.switch_cond(f, inst), ii, .Other)
 			case .Call:
 				note(&uses, count, ir.call_callee(f, inst), ii, .Other)
-				for a in ir.call_args(f, inst) {
-					note(&uses, count, a, ii, .Other)
+				args := ir.call_args(f, inst)
+				plan, inline := mem_inline_plan(s, inst)
+				for a, k in args {
+					role := Use_Role.Other
+					if inline && k == 0 {
+						role = .Store_Ptr // the destination, accessed like a store address
+					} else if inline && k == 1 && plan.kind != .Set {
+						role = .Load_Ptr
+					}
+					note(&uses, count, a, ii, role)
 				}
 			case:
 				for o in inst.ops {
@@ -137,6 +158,60 @@ analyze_uses :: proc(s: ^Isel) {
 			s.fused_cmp[u.def] = false
 		}
 	}
+	// branch on `icmp eq/ne (zext/sext i1 %x), 0`: look through to %x
+	// (what clang emits around __builtin_expect, whose call the parser drops)
+	same_block_single :: proc(f: ^ir.Function, count: []u32, v: ir.Value, block: u32) -> (u32, bool) {
+		if ir.value_tag(v) != .Inst {
+			return 0, false
+		}
+		i := ir.value_index(v)
+		return i, count[i] == 1 && f.nodes[i].block == block
+	}
+	for u in uses {
+		if u.role != .Cond || !s.fused_cmp[u.def] {
+			continue
+		}
+		cmp := &f.insts[u.def]
+		pred := ir.ICmp_Pred(cmp.sub)
+		if pred != .Eq && pred != .Ne {
+			continue
+		}
+		ext_v := cmp.ops[0]
+		if k0, ok0 := const_imm(s, cmp.ops[0]); ok0 && k0 == 0 {
+			ext_v = cmp.ops[1]
+		} else if k1, ok1 := const_imm(s, cmp.ops[1]); !ok1 || k1 != 0 {
+			continue
+		}
+		// a chain of single-use extensions in this block, down to an i1
+		block := f.nodes[u.def].block
+		chain: [4]u32
+		depth := 0
+		x := ext_v
+		for depth < len(chain) {
+			ei, ok := same_block_single(f, count, x, block)
+			if !ok || (f.insts[ei].op != .ZExt && f.insts[ei].op != .SExt) {
+				break
+			}
+			chain[depth] = ei
+			depth += 1
+			x = f.insts[ei].ops[0]
+			if ir.value_type(m, f, x) == ir.T_I1 {
+				break
+			}
+		}
+		if depth == 0 || ir.value_type(m, f, x) != ir.T_I1 {
+			continue
+		}
+		s.fold_to[u.def] = x
+		s.fold_inv[u.def] = pred == .Eq
+		for ei in chain[:depth] {
+			s.skip[ei] = true
+		}
+		if xi, xok := same_block_single(f, count, x, block); xok && f.insts[xi].op == .ICmp {
+			s.fused_cmp[xi] = true
+		}
+	}
+
 	// addr_only can only become false; iterate until stable
 	for changed := true; changed; {
 		changed = false
@@ -791,6 +866,131 @@ receive_arg :: proc(s: ^Isel, t: ir.Type_Id, loc: Arg_Loc) -> Reg {
 	return r
 }
 
+// --- small memcpy / memmove / memset inline ---
+//
+// A constant size of at most MEM_INLINE_OPS accesses at the widest width
+// the `align` attributes allow (LLVM's RISC-V limit is 8 stores for memcpy
+// and memset); larger, volatile or unknown sizes stay libc calls. memmove
+// loads everything before storing, so overlap is harmless.
+
+@(private)
+MEM_INLINE_OPS :: 8
+
+Mem_Kind :: enum u8 {
+	Cpy,
+	Move,
+	Set,
+}
+
+Mem_Plan :: struct {
+	kind:  Mem_Kind,
+	size:  i64,
+	width: i64, // widest access, a power of two <= 8
+}
+
+@(private)
+mem_inline_plan :: proc(s: ^Isel, inst: ^ir.Inst) -> (Mem_Plan, bool) {
+	f := s.f
+	callee := ir.call_callee(f, inst)
+	if ir.value_tag(callee) != .Global {
+		return {}, false
+	}
+	name := s.m.globals[ir.value_index(callee)].name
+	plan: Mem_Plan
+	switch {
+	case has_prefix(name, "llvm.memcpy."):  plan.kind = .Cpy
+	case has_prefix(name, "llvm.memmove."): plan.kind = .Move
+	case has_prefix(name, "llvm.memset."):  plan.kind = .Set
+	case: return {}, false
+	}
+	args := ir.call_args(f, inst)
+	size, ok := const_imm(s, args[2])
+	vol, vok := const_imm(s, args[3])
+	if !ok || !vok || vol != 0 || size <= 0 {
+		return {}, false
+	}
+	align := ir.param_align(ir.call_arg_attrs(f, inst, 0))
+	if plan.kind != .Set {
+		align = min(align, ir.param_align(ir.call_arg_attrs(f, inst, 1)))
+	}
+	plan.size = size
+	plan.width = i64(min(align, 8))
+	n: i64
+	for off: i64 = 0; off < size; off += chunk_width(plan, off) {
+		n += 1
+	}
+	if n > MEM_INLINE_OPS {
+		return {}, false
+	}
+	return plan, true
+}
+
+// Width of the access at `off`: the widest power of two <= plan.width that
+// fits in what is left.
+@(private)
+chunk_width :: proc(plan: Mem_Plan, off: i64) -> i64 {
+	w := plan.width
+	for w > plan.size - off {
+		w /= 2
+	}
+	return w
+}
+
+@(private)
+MEM_WIDTH_OPS := [9][2]Op{1 = {.Lb, .Sb}, 2 = {.Lh, .Sh}, 4 = {.Lw, .Sw}, 8 = {.Ld, .Sd}}
+
+@(private)
+select_mem_inline :: proc(s: ^Isel, inst: ^ir.Inst, plan: Mem_Plan) {
+	args := ir.call_args(s.f, inst)
+	dst := address(s, args[0])
+	switch plan.kind {
+	case .Set:
+		// the byte replicated over 8 bytes
+		val := ZERO
+		if k, ok := const_imm(s, args[1]); ok {
+			if k & 0xff != 0 {
+				val = new_vreg(s.mf, .Int)
+				push(s.mf, mk_li(val, i64(u64(k & 0xff) * 0x0101_0101_0101_0101)))
+			}
+		} else {
+			b := new_vreg(s.mf, .Int)
+			push(s.mf, mk_i(.Andi, b, use(s, args[1]), 0xff))
+			ones := new_vreg(s.mf, .Int)
+			push(s.mf, mk_li(ones, 0x0101_0101_0101_0101))
+			val = new_vreg(s.mf, .Int)
+			push(s.mf, mk_r(.Mul, val, b, ones))
+		}
+		for off: i64 = 0; off < plan.size; {
+			w := chunk_width(plan, off)
+			mem_access(s, MEM_WIDTH_OPS[w][1], val, dst, off, true)
+			off += w
+		}
+	case .Cpy, .Move:
+		src := address(s, args[1])
+		Chunk :: struct {
+			off, w: i64,
+			r:      Reg,
+		}
+		chunks: [MEM_INLINE_OPS]Chunk
+		n := 0
+		for off: i64 = 0; off < plan.size; {
+			w := chunk_width(plan, off)
+			r := new_vreg(s.mf, .Int)
+			mem_access(s, MEM_WIDTH_OPS[w][0], r, src, off, false)
+			if plan.kind == .Cpy {
+				mem_access(s, MEM_WIDTH_OPS[w][1], r, dst, off, true)
+			} else {
+				chunks[n] = {off, w, r}
+				n += 1
+			}
+			off += w
+		}
+		for c in chunks[:n] {
+			mem_access(s, MEM_WIDTH_OPS[c.w][1], c.r, dst, c.off, true)
+		}
+	}
+}
+
 // libc functions the memory intrinsics become (their trailing i1 isvolatile
 // operand is dropped: a libc call is never optimized away here).
 @(private)
@@ -831,6 +1031,10 @@ select_call :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
 		g := &m.globals[ir.value_index(callee)]
 		sym = s.cg.syms[ir.value_index(callee)]
 		if has_prefix(g.name, "llvm.") {
+			if plan, ok := mem_inline_plan(s, inst); ok {
+				select_mem_inline(s, inst, plan)
+				return
+			}
 			if select_inline_intrinsic(s, ii, g.name, args) {
 				return
 			}
@@ -1006,6 +1210,9 @@ libcall_symbol :: proc(cg: ^Codegen, name: string) -> obj.Symbol_Id {
 // trunc, zext, sext between integer types, in the value representation.
 @(private)
 select_int_cast :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
+	if s.skip[ii] {
+		return // folded into a branch (analyze_uses)
+	}
 	m := s.m
 	src := ir.value_type(m, s.f, inst.ops[0])
 	from := m.types[src].width
@@ -1133,6 +1340,14 @@ select_int_binary_imm :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst, width: u32) -> 
 		}
 	} else if !fits_signed(k, 12) {
 		return false
+	}
+	// identities: x + 0, x | 0, x ^ 0, x << 0, x >> 0, x & -1
+	if (k == 0 && op != .And) || (k == -1 && op == .And) {
+		#partial switch op {
+		case .Add, .Sub, .Or, .Xor, .Shl, .LShr, .AShr, .And:
+			push(s.mf, mk_mv(s.vreg_of[ii], use(s, x)))
+			return true
+		}
 	}
 	iop: Op
 	switch width {
@@ -1415,15 +1630,31 @@ select_cond_br :: proc(s: ^Isel, inst: ^ir.Inst, bi: u32) {
 	if ir.value_tag(cv) == .Inst && s.fused_cmp[ir.value_index(cv)] {
 		// compare-and-branch: b<cond> a, b, then (or the inverse to else when
 		// then is the next block)
-		cmp := &s.f.insts[ir.value_index(cv)]
+		ci := ir.value_index(cv)
+		cmp := &s.f.insts[ci]
 		pred := ir.ICmp_Pred(cmp.sub)
+		a, b: Reg
+		if x := s.fold_to[ci]; x != ir.NONE {
+			// through the extension of an i1
+			if ir.value_tag(x) == .Inst && s.fused_cmp[ir.value_index(x)] {
+				inner := &s.f.insts[ir.value_index(x)]
+				pred = ir.ICmp_Pred(inner.sub)
+				if s.fold_inv[ci] {
+					pred = INVERSE_ICMP[pred]
+				}
+				a, b = use(s, inner.ops[0]), use(s, inner.ops[1])
+			} else {
+				pred = .Eq if s.fold_inv[ci] else .Ne
+				a, b = use(s, x), ZERO
+			}
+		} else {
+			a, b = use(s, cmp.ops[0]), use(s, cmp.ops[1])
+		}
 		target, other := then_t, else_t
 		if then_t == next {
 			pred = INVERSE_ICMP[pred]
 			target, other = else_t, then_t
 		}
-		a := use(s, cmp.ops[0])
-		b := use(s, cmp.ops[1])
 		br := BRANCH_OF[pred]
 		if br.swap {
 			a, b = b, a

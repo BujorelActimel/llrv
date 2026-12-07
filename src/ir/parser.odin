@@ -536,7 +536,13 @@ parse_param_attrs :: proc(p: ^Parser) -> Param_Attrs {
 			}
 		case "align":
 			next(p)
-			_ = expect_int(p)
+			n := expect_int(p)
+			switch {
+			case n >= 16: attrs += {.Align_16}
+			case n >= 8:  attrs += {.Align_8}
+			case n >= 4:  attrs += {.Align_4}
+			case n >= 2:  attrs += {.Align_2}
+			}
 			continue
 		case "byval", "sret", "inalloca", "preallocated", "inreg", "byref", "nest", "swiftself", "swifterror", "swiftasync", "elementtype":
 			fail(p, p.tok.pos, "unsupported ABI attribute '%s'", s)

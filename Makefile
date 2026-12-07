@@ -34,7 +34,7 @@ SRC     := $(shell find src -name '*.odin')
 OBJ_SRC := $(wildcard src/obj/*.odin)
 RV_SRC  := $(wildcard src/target/rv64/*.odin)
 COMMON  := $(wildcard tools/common/*.odin)
-TOOLS   := link qemu smoke objtest emittest datatest lltest luatest sqlitetest roundtrip gencases elfbench compilebench insncount
+TOOLS   := link qemu smoke objtest emittest datatest lltest luatest sqlitetest roundtrip gencases elfbench compilebench insncount insnprof
 
 .PHONY: all release debug tools test test-unit test-obj test-emit test-data test-ll test-lua test-sqlite test-smoke roundtrip bench-elf bench-compile bench-insns gencases clean
 .SECONDEXPANSION:

@@ -297,6 +297,10 @@ print_param_attrs :: proc(b: ^strings.Builder, a: Param_Attrs) {
 	if .Writeonly in a { strings.write_string(b, " writeonly") }
 	if .Immarg in a    { strings.write_string(b, " immarg") }
 	if .Nonnull in a   { strings.write_string(b, " nonnull") }
+	if al := param_align(a); al > 1 {
+		strings.write_string(b, " align ")
+		strings.write_uint(b, uint(al))
+	}
 }
 
 print_fn_attrs :: proc(b: ^strings.Builder, a: Fn_Attrs) {

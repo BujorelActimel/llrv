@@ -123,3 +123,7 @@ Older entries in this file and in `measurements.md` name the scripts that were c
 
 - Dense switches (at least 4 cases, case range at most 10x the case count, LLVM's default thresholds) become a jump table: 8-byte absolute block addresses in `.rodata`, one `R_RISCV_64` each against the function symbol, addressed with `auipc`+`addi` (`PCREL_HI20`/`LO12_I`), then `ld` and `jr`. Same form as LLVM for non-PIC medany, and within the census relocation set. Relative 4-byte entries would halve the table but need `ADD32`/`SUB32` relocations across sections.
 - Other switches: binary search over the sorted case values (signed compares; values are sign-extended), `beq` chains of at most 3 at the leaves. No clustering of a sparse switch into dense parts yet; add it if a measured switch needs it.
+
+## 2026-12-07: parameter alignment in the IR
+
+- `align N` on call and function parameters is now kept, as one-hot `Param_Attrs` bits capped at 16 (`ir.param_align`), and printed back. Needed to expand `llvm.memcpy`/`memmove`/`memset` inline with the right access width (no fast unaligned access is assumed). Alignments above 16 print as `align 16`, weaker but valid.

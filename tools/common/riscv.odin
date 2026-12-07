@@ -331,3 +331,11 @@ stem_of :: proc(p: string) -> string {
 	}
 	return b
 }
+
+// Runs under qemu with the block-profile plugin (tests/qemu/tbprof.c); the
+// profile ("<pc hex> <insns> <count>" per block) is written to `out`, which
+// must be inside the repository (mounted in the container).
+qemu_profile :: proc(exe: string, args: []string, out: string) -> Result {
+	plugin := fmt.aprintf("/usr/local/lib/libtbprof.so,out=%s", out) // out: an absolute path
+	return run(qemu_command(exe, args, false, {"qemu-riscv64-plugins", "-plugin", plugin}))
+}

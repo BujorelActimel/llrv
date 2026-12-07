@@ -199,8 +199,23 @@ Param_Attr :: enum u16 {
 	Writeonly,
 	Immarg,
 	Nonnull,
+	// `align N` on a pointer parameter, capped at 16 (enough for any
+	// memory access); at most one is set
+	Align_2,
+	Align_4,
+	Align_8,
+	Align_16,
 }
 Param_Attrs :: bit_set[Param_Attr; u16]
+
+// The `align` of a parameter, 1 when none is given.
+param_align :: proc(a: Param_Attrs) -> u32 {
+	if .Align_16 in a { return 16 }
+	if .Align_8 in a  { return 8 }
+	if .Align_4 in a  { return 4 }
+	if .Align_2 in a  { return 2 }
+	return 1
+}
 
 Fn_Attr :: enum u16 {
 	Nounwind,
