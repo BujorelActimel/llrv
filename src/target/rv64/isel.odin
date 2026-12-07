@@ -34,6 +34,205 @@ Isel :: struct {
 	// the low half in vreg_of / args, the high half here.
 	hi_of:   []Reg,
 	args_hi: []Reg,
+	// Constants and global addresses already materialized in the current
+	// block (reset at each block start): a later use in the same block reuses
+	// the register, which the earlier definition dominates.
+	cache:   map[ir.Value]Reg,
+	// From analyze_uses:
+	addr_only:  []bool, // alloca / constant GEP used only as a load/store address
+	gep_off:    []i64,  // constant offset of a GEP candidate
+	fused_cmp:  []bool, // icmp used only by its block's conditional branch
+	alloca_obj: []u32,  // frame object of each alloca
+}
+
+Use_Role :: enum u8 {
+	Other,
+	Load_Ptr,
+	Store_Ptr,
+	Gep_Base,
+	Cond,
+}
+
+// Which instructions can be folded into their users: a stack slot or a
+// constant-offset GEP whose every use is a load/store address (directly or
+// through further foldable GEPs) needs no register; an icmp whose only use
+// is the conditional branch of its block becomes a compare-and-branch.
+@(private)
+analyze_uses :: proc(s: ^Isel) {
+	f, m := s.f, s.m
+	n := len(f.insts)
+	s.addr_only = make([]bool, n, context.temp_allocator)
+	s.gep_off = make([]i64, n, context.temp_allocator)
+	s.fused_cmp = make([]bool, n, context.temp_allocator)
+	s.alloca_obj = make([]u32, n, context.temp_allocator)
+	Use :: struct {
+		def:  u32,
+		user: u32,
+		role: Use_Role,
+	}
+	uses: [dynamic]Use
+	uses.allocator = context.temp_allocator
+	count := make([]u32, n, context.temp_allocator)
+	note :: proc(uses: ^[dynamic]Use, count: []u32, v: ir.Value, user: u32, role: Use_Role) {
+		if v != ir.NONE && ir.value_tag(v) == .Inst {
+			append(uses, Use{ir.value_index(v), user, role})
+			count[ir.value_index(v)] += 1
+		}
+	}
+	for bi := f.first_block; bi != ir.NO_INDEX; bi = f.blocks[bi].next {
+		for ii := f.blocks[bi].first; ii != ir.NO_INDEX; ii = f.nodes[ii].next {
+			inst := &f.insts[ii]
+			#partial switch inst.op {
+			case .Load:
+				note(&uses, count, inst.ops[0], ii, .Load_Ptr)
+			case .Store:
+				note(&uses, count, inst.ops[0], ii, .Other)
+				note(&uses, count, inst.ops[1], ii, .Store_Ptr)
+			case .Gep:
+				note(&uses, count, inst.ops[0], ii, .Gep_Base)
+				note(&uses, count, inst.ops[1], ii, .Other)
+				note(&uses, count, inst.ops[2], ii, .Other)
+			case .Cond_Br:
+				note(&uses, count, inst.ops[0], ii, .Cond)
+			case .Br:
+			case .Phi:
+				for k in 0 ..< ir.phi_count(inst) {
+					note(&uses, count, ir.phi_value(f, inst, k), ii, .Other)
+				}
+			case .Switch:
+				note(&uses, count, ir.switch_cond(f, inst), ii, .Other)
+			case .Call:
+				note(&uses, count, ir.call_callee(f, inst), ii, .Other)
+				for a in ir.call_args(f, inst) {
+					note(&uses, count, a, ii, .Other)
+				}
+			case:
+				for o in inst.ops {
+					note(&uses, count, o, ii, .Other)
+				}
+			}
+		}
+	}
+
+	// candidates: allocas, and GEPs with constant indices
+	for bi := f.first_block; bi != ir.NO_INDEX; bi = f.blocks[bi].next {
+		for ii := f.blocks[bi].first; ii != ir.NO_INDEX; ii = f.nodes[ii].next {
+			inst := &f.insts[ii]
+			#partial switch inst.op {
+			case .Alloca:
+				s.addr_only[ii] = true
+			case .Gep:
+				if off, ok := gep_const_offset(s, inst); ok {
+					s.addr_only[ii] = true
+					s.gep_off[ii] = off
+				}
+			case .ICmp:
+				s.fused_cmp[ii] = count[ii] == 1
+			}
+		}
+	}
+	for u in uses {
+		if s.fused_cmp[u.def] && (u.role != .Cond || f.nodes[u.user].block != f.nodes[u.def].block) {
+			s.fused_cmp[u.def] = false
+		}
+	}
+	// addr_only can only become false; iterate until stable
+	for changed := true; changed; {
+		changed = false
+		for u in uses {
+			if !s.addr_only[u.def] {
+				continue
+			}
+			ok := u.role == .Load_Ptr || u.role == .Store_Ptr ||
+				(u.role == .Gep_Base && f.insts[u.user].op == .Gep && s.addr_only[u.user])
+			if !ok {
+				s.addr_only[u.def] = false
+				changed = true
+			}
+		}
+	}
+	_ = m
+}
+
+// The constant byte offset of a GEP whose indices are all constants.
+@(private)
+gep_const_offset :: proc(s: ^Isel, inst: ^ir.Inst) -> (i64, bool) {
+	m := s.m
+	src := inst.type
+	k0, ok0 := const_int_of(s, inst.ops[1])
+	if !ok0 {
+		return 0, false
+	}
+	off := k0 * i64(m.types[src].size)
+	if inst.ops[2] != ir.NONE {
+		k1, ok1 := const_int_of(s, inst.ops[2])
+		if !ok1 {
+			return 0, false
+		}
+		sty := m.types[src]
+		#partial switch sty.kind {
+		case .Struct:
+			off += i64(ir.field_offset(m, src, int(k1)))
+		case .Array:
+			off += k1 * i64(m.types[sty.elem].size)
+		case:
+			return 0, false
+		}
+	}
+	return off, true
+}
+
+// Where a load or store goes: a frame object or a base register, plus a
+// constant offset, looking through foldable allocas and GEPs.
+@(private)
+Addr :: struct {
+	frame: bool,
+	obj:   u32,
+	base:  Reg,
+	off:   i64,
+}
+
+@(private)
+address :: proc(s: ^Isel, v: ir.Value) -> Addr {
+	if ir.value_tag(v) == .Inst {
+		ii := ir.value_index(v)
+		if s.addr_only[ii] {
+			inst := &s.f.insts[ii]
+			if inst.op == .Alloca {
+				return Addr{frame = true, obj = s.alloca_obj[ii]}
+			}
+			a := address(s, inst.ops[0])
+			a.off += s.gep_off[ii]
+			return a
+		}
+	}
+	return Addr{base = use(s, v)}
+}
+
+// A load (dst) or store (value) of `op` at a + extra.
+@(private)
+mem_access :: proc(s: ^Isel, op: Op, reg: Reg, a: Addr, extra: i64, store: bool) {
+	off := a.off + extra
+	mk :: proc(op: Op, reg, base: Reg, off: i64, store: bool) -> MInst {
+		return mk_store(op, reg, base, off) if store else mk_i(op, reg, base, off)
+	}
+	if a.frame {
+		push(s.mf, mk_frame(mk(op, reg, NO_REG, off, store), a.obj)) // frame lowering handles any offset
+		return
+	}
+	base := a.base
+	if !fits_signed(off, 12) {
+		base = add_const(s, base, off)
+		off = 0
+	}
+	push(s.mf, mk(op, reg, base, off, store))
+}
+
+// Starts filling MIR block b and forgets the per-block constant cache.
+@(private)
+start_block :: proc(s: ^Isel, b: u32) {
+	begin_block(s.mf, b)
+	clear(&s.cache)
 }
 
 // The only first-class aggregate in the census: [2 x i64], a 16-byte struct
@@ -83,6 +282,8 @@ isel_function :: proc(cg: ^Codegen, f: ^ir.Function, id: u32) -> ^MFunction {
 	mf.sym = cg.syms[f.global]
 	mf.id = id
 	s := Isel{cg = cg, m = m, f = f, g = g, mf = mf}
+	s.cache = make(map[ir.Value]Reg, context.temp_allocator)
+	analyze_uses(&s)
 
 	s.vreg_of = make([]Reg, len(f.insts), context.temp_allocator)
 	s.hi_of = make([]Reg, len(f.insts), context.temp_allocator)
@@ -106,7 +307,7 @@ isel_function :: proc(cg: ^Codegen, f: ^ir.Function, id: u32) -> ^MFunction {
 
 	first := true
 	for bi := f.first_block; bi != ir.NO_INDEX; bi = f.blocks[bi].next {
-		begin_block(mf, s.block[bi])
+		start_block(&s, s.block[bi])
 		if first {
 			copy_params(&s)
 			first = false
@@ -118,7 +319,7 @@ isel_function :: proc(cg: ^Codegen, f: ^ir.Function, id: u32) -> ^MFunction {
 	// Split edges go after all IR blocks; each ends in an explicit jump.
 	for i := 0; i < len(s.edges); i += 1 {
 		e := s.edges[i]
-		begin_block(mf, e.mblock)
+		start_block(&s, e.mblock)
 		phi_copies(&s, e.pred, e.succ)
 		push(mf, mk_j(s.block[e.succ]))
 	}
@@ -130,9 +331,48 @@ isel_fail :: proc(s: ^Isel, format: string, args: ..any) -> ! {
 	cg_fail("isel: @%s: %s", s.g.name, fmt.tprintf(format, ..args))
 }
 
-// An IR value in a register. Constants and global addresses are
-// materialized at every use (-O0 quality; no caching).
+// An IR value in a register. Integer zero (and null) is the zero register;
+// other constants and global addresses are materialized once per block.
 use :: proc(s: ^Isel, v: ir.Value) -> Reg {
+	tag := ir.value_tag(v)
+	if tag != .Const && tag != .Global {
+		return use_uncached(s, v)
+	}
+	if k, ok := const_imm(s, v); ok && k == 0 {
+		return ZERO
+	}
+	if r, ok := s.cache[v]; ok {
+		return r
+	}
+	r := use_uncached(s, v)
+	s.cache[v] = r
+	return r
+}
+
+// The value of an integer (or null / zero / undef pointer and integer)
+// constant in the value representation.
+const_imm :: proc(s: ^Isel, v: ir.Value) -> (i64, bool) {
+	if ir.value_tag(v) != .Const {
+		return 0, false
+	}
+	c := &s.m.consts[ir.value_index(v)]
+	#partial switch c.kind {
+	case .Int:
+		val := i64(c.val)
+		if s.m.types[c.type].width == 1 {
+			val &= 1
+		}
+		return val, true
+	case .Null, .Zero, .Undef:
+		if !ir.is_fp(s.m, c.type) && !is_pair(s.m, c.type) {
+			return 0, true
+		}
+	}
+	return 0, false
+}
+
+@(private)
+use_uncached :: proc(s: ^Isel, v: ir.Value) -> Reg {
 	m := s.m
 	idx := ir.value_index(v)
 	switch ir.value_tag(v) {
@@ -341,7 +581,10 @@ select_alloca :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
 	ty := s.m.types[inst.type]
 	align := max(ty.align, ir_align(inst.align), 1)
 	obj := new_frame_object(s.mf, max(ty.size, 1), align)
-	push(s.mf, mk_frame(mk_i(.Addi, s.vreg_of[ii], NO_REG, 0), obj))
+	s.alloca_obj[ii] = obj
+	if !s.addr_only[ii] {
+		push(s.mf, mk_frame(mk_i(.Addi, s.vreg_of[ii], NO_REG, 0), obj))
+	}
 }
 
 // Load and store opcodes by type. Loads keep the value representation:
@@ -382,14 +625,14 @@ check_ordering :: proc(s: ^Isel, inst: ^ir.Inst) {
 @(private)
 select_load :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
 	check_ordering(s, inst)
+	a := address(s, inst.ops[0])
 	if is_pair(s.m, inst.type) {
-		p := use(s, inst.ops[0])
-		push(s.mf, mk_i(.Ld, s.vreg_of[ii], p, 0))
-		push(s.mf, mk_i(.Ld, s.hi_of[ii], p, 8))
+		mem_access(s, .Ld, s.vreg_of[ii], a, 0, false)
+		mem_access(s, .Ld, s.hi_of[ii], a, 8, false)
 		return
 	}
 	op, _ := mem_ops(s, inst.type)
-	push(s.mf, mk_i(op, s.vreg_of[ii], use(s, inst.ops[0]), 0))
+	mem_access(s, op, s.vreg_of[ii], a, 0, false)
 }
 
 @(private)
@@ -397,14 +640,14 @@ select_store :: proc(s: ^Isel, inst: ^ir.Inst) {
 	check_ordering(s, inst)
 	if is_pair(s.m, ir.value_type(s.m, s.f, inst.ops[0])) {
 		lo, hi := use_pair(s, inst.ops[0])
-		p := use(s, inst.ops[1])
-		push(s.mf, mk_store(.Sd, lo, p, 0))
-		push(s.mf, mk_store(.Sd, hi, p, 8))
+		a := address(s, inst.ops[1])
+		mem_access(s, .Sd, lo, a, 0, true)
+		mem_access(s, .Sd, hi, a, 8, true)
 		return
 	}
 	_, op := mem_ops(s, ir.value_type(s.m, s.f, inst.ops[0]))
 	value := use(s, inst.ops[0])
-	push(s.mf, mk_store(op, value, use(s, inst.ops[1]), 0))
+	mem_access(s, op, value, address(s, inst.ops[1]), 0, true)
 }
 
 // --- calling convention (lp64d, scalars only: the census has no sret,
@@ -814,6 +1057,9 @@ select_int_binary :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
 	if ty.kind != .Int {
 		isel_fail(s, "'%s' on a non-integer type", ir.OPCODE_NAMES[inst.op])
 	}
+	if select_int_binary_imm(s, ii, inst, ty.width) {
+		return
+	}
 	a := use(s, inst.ops[0])
 	b := use(s, inst.ops[1])
 	d := s.vreg_of[ii]
@@ -855,10 +1101,168 @@ select_int_binary :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
 	}
 }
 
+// Immediate forms (addi, andi, slli, ...) when one operand is a constant
+// that fits the 12-bit immediate (or the shift range). Returns false when
+// no immediate form applies.
+@(private)
+select_int_binary_imm :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst, width: u32) -> bool {
+	op := inst.op
+	x, kv := inst.ops[0], inst.ops[1]
+	k, ok := const_imm(s, kv)
+	if !ok {
+		#partial switch op {
+		case .Add, .And, .Or, .Xor: // commutative: constant on the left
+			k, ok = const_imm(s, x)
+			x = inst.ops[1]
+		}
+		if !ok {
+			return false
+		}
+	}
+	if op == .Sub {
+		k = -k
+	}
+	if width == 1 || width > 64 {
+		return false
+	}
+	shift := op == .Shl || op == .LShr || op == .AShr
+	if shift {
+		if k < 0 || k >= i64(width) {
+			return false // poison in LLVM; leave it to the register form
+		}
+	} else if !fits_signed(k, 12) {
+		return false
+	}
+	iop: Op
+	switch width {
+	case 64:
+		#partial switch op {
+		case .Add, .Sub: iop = .Addi
+		case .And:       iop = .Andi
+		case .Or:        iop = .Ori
+		case .Xor:       iop = .Xori
+		case .Shl:       iop = .Slli
+		case .LShr:      iop = .Srli
+		case .AShr:      iop = .Srai
+		case: return false
+		}
+	case 32:
+		#partial switch op {
+		case .Add, .Sub: iop = .Addiw
+		case .And:       iop = .Andi // sign-extended inputs and imm: result stays sign-extended
+		case .Or:        iop = .Ori
+		case .Xor:       iop = .Xori
+		case .Shl:       iop = .Slliw
+		case .LShr:      iop = .Srliw
+		case .AShr:      iop = .Sraiw
+		case: return false
+		}
+	case 8, 16:
+		#partial switch op {
+		case .Add, .Sub: iop = .Addi
+		case .And:       iop = .Andi
+		case .Or:        iop = .Ori
+		case .Xor:       iop = .Xori
+		case .Shl:       iop = .Slli
+		case .LShr:      iop = .Srli
+		case .AShr:      iop = .Srai
+		case: return false
+		}
+	case:
+		return false
+	}
+	a := use(s, x)
+	d := s.vreg_of[ii]
+	if width == 8 || width == 16 {
+		// same rules as the register form: zero-extend for lshr, re-extend
+		// results that can leave the width
+		if op == .LShr {
+			a = zero_extend(s, a, width)
+		}
+		t := new_vreg(s.mf, .Int)
+		push(s.mf, mk_i(iop, t, a, k))
+		#partial switch op {
+		case .Add, .Sub, .Shl, .LShr:
+			t = sign_extend(s, t, width)
+		}
+		push(s.mf, mk_mv(d, t))
+		return true
+	}
+	push(s.mf, mk_i(iop, d, a, k))
+	return true
+}
+
+// icmp against a small constant: slti / sltiu, or xori + seqz / snez.
+@(private)
+select_icmp_imm :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) -> bool {
+	k, ok := const_imm(s, inst.ops[1])
+	if !ok {
+		return false
+	}
+	pred := ir.ICmp_Pred(inst.sub)
+	mf := s.mf
+	d := s.vreg_of[ii]
+	// a <= k is a < k+1, a > k is !(a < k+1); only when k+1 still fits and,
+	// for unsigned, does not wrap
+	inc_ok := fits_signed(k + 1, 12) && (k >= 0 || (pred != .Ule && pred != .Ugt))
+	#partial switch pred {
+	case .Eq, .Ne:
+		if !fits_signed(k, 12) {
+			return false
+		}
+		a := use(s, inst.ops[0])
+		x := a
+		if k != 0 {
+			x = new_vreg(mf, .Int)
+			push(mf, mk_i(.Xori, x, a, k))
+		}
+		if pred == .Eq {
+			push(mf, mk_i(.Sltiu, d, x, 1)) // seqz
+		} else {
+			push(mf, mk_r(.Sltu, d, ZERO, x)) // snez
+		}
+	case .Slt, .Ult, .Sge, .Uge:
+		if !fits_signed(k, 12) {
+			return false
+		}
+		op := Op.Slti if pred == .Slt || pred == .Sge else Op.Sltiu
+		a := use(s, inst.ops[0])
+		if pred == .Slt || pred == .Ult {
+			push(mf, mk_i(op, d, a, k))
+		} else {
+			t := new_vreg(mf, .Int)
+			push(mf, mk_i(op, t, a, k))
+			push(mf, mk_i(.Xori, d, t, 1))
+		}
+	case .Sle, .Ule, .Sgt, .Ugt:
+		if !inc_ok {
+			return false
+		}
+		op := Op.Slti if pred == .Sle || pred == .Sgt else Op.Sltiu
+		a := use(s, inst.ops[0])
+		if pred == .Sle || pred == .Ule {
+			push(mf, mk_i(op, d, a, k + 1))
+		} else {
+			t := new_vreg(mf, .Int)
+			push(mf, mk_i(op, t, a, k + 1))
+			push(mf, mk_i(.Xori, d, t, 1))
+		}
+	case:
+		return false
+	}
+	return true
+}
+
 // icmp to 0 or 1. Sign extension keeps both the signed and the unsigned
 // order of values of the same width, so no operand needs extending.
 @(private)
 select_icmp :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
+	if s.fused_cmp[ii] {
+		return // becomes the compare-and-branch of select_cond_br
+	}
+	if select_icmp_imm(s, ii, inst) {
+		return
+	}
 	a := use(s, inst.ops[0])
 	b := use(s, inst.ops[1])
 	d := s.vreg_of[ii]
@@ -1003,10 +1407,31 @@ edge_target :: proc(s: ^Isel, pred, succ: u32) -> u32 {
 
 @(private)
 select_cond_br :: proc(s: ^Isel, inst: ^ir.Inst, bi: u32) {
-	c := use(s, inst.ops[0])
 	then_t := edge_target(s, bi, ir.value_index(inst.ops[1]))
 	else_t := edge_target(s, bi, ir.value_index(inst.ops[2]))
 	next := s.mf.cur_block + 1
+	cv := inst.ops[0]
+	if ir.value_tag(cv) == .Inst && s.fused_cmp[ir.value_index(cv)] {
+		// compare-and-branch: b<cond> a, b, then (or the inverse to else when
+		// then is the next block)
+		cmp := &s.f.insts[ir.value_index(cv)]
+		pred := ir.ICmp_Pred(cmp.sub)
+		target, other := then_t, else_t
+		if then_t == next {
+			pred = INVERSE_ICMP[pred]
+			target, other = else_t, then_t
+		}
+		a := use(s, cmp.ops[0])
+		b := use(s, cmp.ops[1])
+		br := BRANCH_OF[pred]
+		if br.swap {
+			a, b = b, a
+		}
+		push(s.mf, mk_branch(br.op, a, b, target))
+		push(s.mf, mk_j(other))
+		return
+	}
+	c := use(s, cv)
 	if then_t == next {
 		// fall through into `then`
 		push(s.mf, mk_branch(.Beq, c, ZERO, else_t))
@@ -1073,6 +1498,9 @@ const_int_of :: proc(s: ^Isel, v: ir.Value) -> (i64, bool) {
 // as GEP requires.
 @(private)
 select_gep :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
+	if s.addr_only[ii] {
+		return // folded into the loads and stores that use it
+	}
 	m := s.m
 	src := inst.type
 	addr := use(s, inst.ops[0])
@@ -1269,4 +1697,21 @@ select_fp_cast :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
 		}
 		push(s.mf, mk_r1(op, d, x, RM_DYN))
 	}
+}
+
+@(private)
+INVERSE_ICMP := [ir.ICmp_Pred]ir.ICmp_Pred {
+	.Eq = .Ne, .Ne = .Eq, .Slt = .Sge, .Sge = .Slt, .Sgt = .Sle, .Sle = .Sgt,
+	.Ult = .Uge, .Uge = .Ult, .Ugt = .Ule, .Ule = .Ugt,
+}
+
+// The branch for an icmp predicate; swap: compare b, a.
+@(private)
+BRANCH_OF := [ir.ICmp_Pred]struct {
+	op:   Op,
+	swap: bool,
+}{
+	.Eq = {.Beq, false}, .Ne = {.Bne, false},
+	.Slt = {.Blt, false}, .Sge = {.Bge, false}, .Sgt = {.Blt, true}, .Sle = {.Bge, true},
+	.Ult = {.Bltu, false}, .Uge = {.Bgeu, false}, .Ugt = {.Bltu, true}, .Ule = {.Bgeu, true},
 }

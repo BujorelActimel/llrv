@@ -142,3 +142,17 @@ Every entry: date, machine, build, input, command, result.
 | + spill cost (loop-weighted uses / length) instead of "ends last" | **27.3%** | **16.9%** | 8.8% | 33.9% |
 
 - SSA input stays worse for Lua: in `luaV_execute`, after mem2reg, the dispatch loop's phis (417) are passed between the loop header and the merge block where all opcode handlers rejoin. A header phi and the merge phi it feeds could share a register (the copies would vanish), but with one interval per value both span the whole loop and interfere. Needs lifetime intervals with holes, splitting and copy coalescing (Wimmer and Franz). Spill heuristics alone move little.
+
+## 2026-12-07: isel patterns
+
+- Same method as the previous entries. All program tests pass on both inputs after each group, with the allocation checker on.
+
+| step | unopt geomean | SSA geomean | SSA lua fib | SSA speedtest1 |
+|---|---|---|---|---|
+| allocator round 2 (Dec 6) | 27.3% | 16.9% | 8.8% | 33.9% |
+| + zero register for zero constants, per-block constant/global address reuse, immediate forms (`addi`, `andi`, shifts, `slti[u]`, ...) | 29.5% | 17.7% | 9.0% | 37.1% |
+| + stack slots and constant-offset GEPs used only as load/store addresses folded into the access; `icmp` used only by its block's branch fused into a compare-and-branch | **35.9%** | **18.6%** | 9.3% | 39.7% |
+
+- Unoptimized input, per benchmark: bintree 44.5%, fib 26.3%, mandel 28.4%, sieve 25.1%, strings 60.0%, speedtest1 43.1%. Still below clang -O0 (56.2%).
+- SSA input barely moves: the Lua benchmarks are dominated by the allocator problem in `luaV_execute` (previous entry), not by isel.
+- sqlite3 `.text`: 1.8 MB -> 1.1 MB (clang -O1: 1.0 MB). Compile of `sqlite3.ll` (release, M1 Pro, 3 runs): total 141-156 ms; isel 13 -> 22 ms (use analysis, per-block constant cache), regalloc 72 -> 51 ms (fewer virtual registers).

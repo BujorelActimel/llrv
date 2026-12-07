@@ -1,6 +1,6 @@
 # Status and next steps
 
-Last updated: 2026-12-05. Details of every number are in `measurements.md`, design choices in `decisions.md`, the code generation plan in `codegen-roadmap.md`, the guide for writing passes in `passes.md`.
+Last updated: 2026-12-07. Details of every number are in `measurements.md`, design choices in `decisions.md`, the code generation plan in `codegen-roadmap.md`, the guide for writing passes in `passes.md`.
 
 ## Where the project stands
 
@@ -35,11 +35,11 @@ What exists: parser, IR (now with `undef`), verifier, printer; RV64IMD encoder; 
 |---|---|---|
 | clang -O0 | 56% | 47-69% |
 | llrv, naive allocator | about 5% | 3-12% |
-| llrv, linear scan (today's input) | **22.7%** | 16-38% |
-| llrv, linear scan on LLVM-mem2reg input | 10.0% | 4-29% |
+| llrv, linear scan (today's input) | **35.9%** | 25-60% |
+| llrv, linear scan on LLVM-mem2reg input | 18.6% | 9-45% |
 
-- sqlite3 `.text`: 1.8 MB (naive 7.5 MB, clang -O1 1.0 MB). Peak RSS 71 MB (clang -O1: 352 MB).
-- **Why below clang -O0** (which also keeps variables in memory): our isel is deliberately naive. Stack-slot and global addresses are computed into registers instead of being folded into the load/store, constants are rematerialized at every use, compares and branches are separate (`slt` + `bne`), a0-a7 / fa0-fa7 are not allocated (16 registers unused), and spilled values are spilled whole.
+- sqlite3 `.text`: 1.1 MB (naive 7.5 MB, clang -O1 1.0 MB). Peak RSS 71 MB (clang -O1: 352 MB).
+- **Why still below clang -O0** (which also keeps variables in memory): stack-slot folding, compare-and-branch fusion, immediate forms and a0-a7 allocation are done (Dec 6-7); what remains is mostly the allocator (spilled values are spilled whole, no splitting or coalescing) and global addresses still taking a separate `auipc`+`addi` per block.
 - **Why SSA input is worse for Lua** (expected for basic linear scan): in `luaV_execute` many values stay live across the VM loop; one interval per value without splitting spills them whole, every use reloads, every definition stores, and the frame grows to 9.9 KB, so about 3,100 accesses need the slow large-offset sequence. Splitting is the known fix (Wimmer and Franz). This matters most: SSA input is what mem2reg produces.
 - The proxy counts instructions, not time. Our extra instructions are mostly loads and stores, which cost more than ALU operations on the in-order U74, so the real gap on the board may be somewhat larger until values live in registers.
 
@@ -66,7 +66,8 @@ Biggest uncertainty: how close simple passes get to LLVM -O1's instcombine, SROA
 4. ~~Runtime proxy~~ (Dec 5; `make bench-insns`).
 5. ~~First linear-scan allocator~~ (Dec 5; `-regalloc=naive|linear`, `-naive-funcs=`, checker in debug builds).
 6. **Allocator, round 2.** Done 2026-12-06: a0-a7 / fa0-fa7 allocatable, copy hints, spill slot sharing, frame ordered by accesses, direct phi copies, spill cost. Proxy geomean 22.7% -> 27.3% (unoptimized IR), 10.0% -> 16.9% (SSA input). Still open: lifetime intervals with holes, splitting, copy coalescing (what SSA input needs; `measurements.md`), and profiling regalloc time.
-7. **isel patterns** (above), one at a time, each with its proxy number.
+7. ~~isel patterns~~ (Dec 7): zero register, constant reuse, immediate forms, address folding into loads/stores, compare-and-branch fusion. Proxy 27.3% -> 35.9% (unopt), 16.9% -> 18.6% (SSA). Possible follow-ups: `%pcrel_lo` folding of global addresses into the access, jump tables.
+7b. **Allocator, round 3**: lifetime holes, splitting, copy coalescing. This is now the main lever for SSA input (Lua on SSA input is 9-21%).
 8. **mem2reg** (Mihai): dominator tree, phi placement (Cytron et al., or Braun et al.), renaming; compared against `LLVM_PREPASS=mem2reg`.
 9. **Gap-report tooling**: our IR vs `opt` per pass and per function (instruction, load, store, phi counts), so the passes have a to-do list.
 10. **Core passes** (Mihai, M4), presets and the ablation script.
