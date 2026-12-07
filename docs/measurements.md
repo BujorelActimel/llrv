@@ -128,3 +128,17 @@ Every entry: date, machine, build, input, command, result.
 - Why SSA input is worse for Lua: in `luaV_execute`, many values stay live across the VM loop; one interval per value without splitting spills them whole, every use reloads and every definition stores, and the frame grows to 9.9 KB, so about 3,100 accesses need the `lui`+`addi`+`add` sequence for large offsets (33k instructions vs 18k on unoptimized input). Next: spill cost (uses, loop depth) instead of "ends last", live-range splitting, spill slot sharing and hot slots near sp, allocating a0-a7/fa0-fa7.
 - Compile time, `build/llrv sqlite3.ll -o x.o -time` (release, Apple M1 Pro, 3 runs): total 157-184 ms (naive: 141 ms); regalloc 72-74 ms (naive: 12 ms), frame 3.5 ms and emit 13 ms (naive: 16 and 45 ms; less code). Liveness uses per-block bitsets over all virtual registers, likely the main cost in `sqlite3VdbeExec`; profile before optimizing.
 - Output: sqlite3 `.text` 1.8 MB (naive 7.5 MB; clang -O1 1.0 MB). Peak RSS 71 MB.
+
+## 2026-12-06: register allocator round 2
+
+- Same method as the previous entries (`insncount` proxy; "share of -O1" = insns(-O1) / insns(llrv); clang -O0 = 56.2% geomean). Each step measured on clang's unoptimized IR ("unopt") and on `opt -passes=mem2reg` output ("SSA"). All program tests pass on both inputs after every step, with the allocation checker on.
+
+| step | unopt geomean | SSA geomean | SSA lua fib | SSA speedtest1 |
+|---|---|---|---|---|
+| first linear scan (Dec 5) | 22.7% | 10.0% | 5.2% | 29.1% |
+| + a0-a7 / fa0-fa7 allocatable (fixed lifetimes), copy hints | 23.7% | 11.9% | 6.3% | 30.5% |
+| + spill slot sharing, frame ordered by accesses (hot slots near sp) | 26.9% | 14.2% | 7.3% | 32.0% |
+| + phi copies direct unless a swap needs a temporary (isel) | 26.9% | 16.3% | 8.5% | 33.1% |
+| + spill cost (loop-weighted uses / length) instead of "ends last" | **27.3%** | **16.9%** | 8.8% | 33.9% |
+
+- SSA input stays worse for Lua: in `luaV_execute`, after mem2reg, the dispatch loop's phis (417) are passed between the loop header and the merge block where all opcode handlers rejoin. A header phi and the merge phi it feeds could share a register (the copies would vanish), but with one interval per value both span the whole loop and interfere. Needs lifetime intervals with holes, splitting and copy coalescing (Wimmer and Franz). Spill heuristics alone move little.

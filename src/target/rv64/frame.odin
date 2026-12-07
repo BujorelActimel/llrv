@@ -1,5 +1,7 @@
 package rv64
 
+import "core:slice"
+
 // Frame lowering (docs/codegen-roadmap.md, section 5): lays out the frame
 // objects, adds prologue and epilogue, and turns every frame-object operand
 // into an sp-relative one.
@@ -32,8 +34,35 @@ lower_frame :: proc(f: ^MFunction) {
 		}
 	}
 
+	// Most-accessed objects first, closest to sp: loads and stores reach
+	// only +/-2 KiB from sp in one instruction, and spill slots and small
+	// variables are accessed far more often than large arrays.
+	uses := make([]u32, len(f.frame), context.temp_allocator)
+	for &inst in f.insts {
+		if .Frame in inst.flags {
+			uses[u32(inst.rs1)] += 1
+		}
+	}
+	order := make([]u32, len(f.frame), context.temp_allocator)
+	for i in 0 ..< len(order) {
+		order[i] = u32(i)
+	}
+	Ctx :: struct {
+		f:    ^MFunction,
+		uses: []u32,
+	}
+	ctx := Ctx{f, uses}
+	context.user_ptr = &ctx
+	slice.stable_sort_by(order, proc(a, b: u32) -> bool {
+		c := (^Ctx)(context.user_ptr)
+		if c.uses[a] != c.uses[b] {
+			return c.uses[a] > c.uses[b]
+		}
+		return c.f.frame[a].size < c.f.frame[b].size
+	})
 	off := outgoing
-	for &obj in f.frame {
+	for oi in order {
+		obj := &f.frame[oi]
 		if obj.incoming {
 			continue
 		}

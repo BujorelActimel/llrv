@@ -17,11 +17,16 @@ package rv64
 //   - intervals that cross a call get only callee-saved registers (s0-s11,
 //     fs0-fs11), which are saved in the prologue and restored before each
 //     return;
-//   - other intervals prefer the caller-saved t3-t5 / ft3-ft11 first;
-//   - not allocated: a0-a7 / fa0-fa7 (isel uses them in short fixed
-//     sequences around calls, returns and entry; excluding them avoids
-//     conflicts by construction), t0-t2 / ft0-ft2 (spill scratch), t6
-//     (frame and branch scratch), ra, sp, gp, tp, zero.
+//   - other intervals also get the caller-saved t3-t5 / ft3-ft11 and the
+//     argument registers a0-a7 / fa0-fa7. Isel uses argument registers
+//     only in short fixed sequences (incoming arguments at entry, argument
+//     moves before a call, the result after it, the value before `ret`);
+//     those fixed lifetimes are computed first, and an interval may take an
+//     argument register only where it overlaps none of them;
+//   - copy hints: an interval first tries the register of the other side of
+//     a `mv` it takes part in, so argument and phi moves often disappear;
+//   - not allocated: t0-t2 / ft0-ft2 (spill scratch), t6 (frame and branch
+//     scratch), ra, sp, gp, tp, zero.
 //
 // Functions that call a returns_twice function (setjmp) keep the naive
 // allocator: after a longjmp, values in registers would be stale.
@@ -45,6 +50,13 @@ ALLOC_FP_CALLER := [?]Reg{FT0 + 3, FT0 + 4, FT0 + 5, FT0 + 6, FT0 + 7, FT8, FT8 
 @(private)
 ALLOC_FP_CALLEE := [?]Reg{FS0, FS0 + 1, FS2, FS2 + 1, FS2 + 2, FS2 + 3, FS2 + 4, FS2 + 5, FS2 + 6, FS2 + 7, FS2 + 8, FS2 + 9}
 
+// Argument registers, high ones first (a0/fa0 are the most used by calls
+// and returns, so they are tried last).
+@(private)
+ALLOC_INT_ARG := [?]Reg{A7, A6, A5, A4, A3, A2, A1, A0}
+@(private)
+ALLOC_FP_ARG := [?]Reg{FA7, FA7 - 1, FA7 - 2, FA7 - 3, FA7 - 4, FA7 - 5, FA7 - 6, FA0}
+
 @(private)
 CALLEE_SAVED :: Reg_Set{8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 40, 41, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59}
 
@@ -54,6 +66,7 @@ Interval :: struct {
 	start: i32,
 	end:   i32,
 	cross: bool, // a call lies strictly inside
+	cost:  f32,  // spill cost per position: loop-weighted uses and defs / length
 }
 
 // Live sets: one bit per virtual register, `words` u64 per block.
@@ -154,6 +167,25 @@ regalloc_linear :: proc(f: ^MFunction, check: bool) -> Regalloc_Stats {
 		}
 	}
 
+	// --- loop depth (for spill costs) ---
+	// A branch to an earlier block in layout is taken as a loop back edge and
+	// the blocks between target and source as its body. An approximation
+	// that fits the contiguous loops clang lays out; it only steers spilling.
+	depth := make([]i32, nb + 1, context.temp_allocator)
+	for b in 0 ..< nb {
+		for t in succ_list[b] {
+			if int(t) <= b {
+				depth[t] += 1
+				depth[b + 1] -= 1
+			}
+		}
+	}
+	for b in 1 ..< nb {
+		depth[b] += depth[b - 1]
+	}
+	weight := make([]f32, nv, context.temp_allocator)
+	@(static, rodata) POW10 := [5]f32{1, 10, 100, 1000, 10000}
+
 	// --- intervals ---
 	// Position of instruction i: uses at 2i, its def at 2i+1.
 	start := make([]i32, nv, context.temp_allocator)
@@ -183,16 +215,19 @@ regalloc_linear :: proc(f: ^MFunction, check: bool) -> Regalloc_Stats {
 				widen(start, end, w * 64 + int(ctz(x)), be)
 			}
 		}
+		w := POW10[min(depth[b], 4)]
 		for i in blk.first ..< blk.first + blk.n {
 			inst := &f.insts[i]
 			ops := operands(inst)
 			for u in ops.uses {
 				if is_virtual(u) {
 					widen(start, end, vidx(u), i32(2 * i))
+					weight[vidx(u)] += w
 				}
 			}
 			if is_virtual(ops.def) {
 				widen(start, end, vidx(ops.def), i32(2 * i + 1))
+				weight[vidx(ops.def)] += w
 			}
 			if is_call(inst) {
 				append(&calls, i32(2 * i))
@@ -205,6 +240,7 @@ regalloc_linear :: proc(f: ^MFunction, check: bool) -> Regalloc_Stats {
 			continue
 		}
 		iv := Interval{vreg = VREG_BASE + Reg(v), start = start[v], end = end[v]}
+		iv.cost = weight[v] / f32(end[v] - start[v] + 1)
 		// first call position after start
 		k, _ := slice.binary_search_by(calls[:], iv.start, proc(a, b: i32) -> slice.Ordering {
 			return slice.cmp(a, b)
@@ -218,6 +254,95 @@ regalloc_linear :: proc(f: ^MFunction, check: bool) -> Regalloc_Stats {
 	slice.sort_by(intervals[:], proc(a, b: Interval) -> bool { return a.start < b.start })
 	stats.intervals = len(intervals)
 
+	// --- fixed lifetimes of argument registers ---
+	// Ranges [start, end] in positions, per register, in order. A range opens
+	// at a physical def (or at entry for incoming arguments) and extends to
+	// the last use before the next def; isel never carries one across a
+	// block boundary.
+	fixed: [64][dynamic]Range
+	for &l in fixed {
+		l.allocator = context.temp_allocator
+	}
+	arg_regs := reg_set_of(..ALLOC_INT_ARG[:]) + reg_set_of(..ALLOC_FP_ARG[:])
+	{
+		NONE :: max(i32)
+		open_s, open_e: [64]i32
+		for r in 0 ..< 64 {
+			open_s[r] = NONE
+		}
+		close :: proc(fixed: ^[64][dynamic]Range, open_s, open_e: ^[64]i32, r: int) {
+			if open_s[r] != NONE && open_e[r] >= open_s[r] {
+				append(&fixed[r], Range{open_s[r], open_e[r]})
+			}
+			open_s[r] = NONE
+		}
+		for b in 0 ..< nb {
+			if b == 0 {
+				for r in arg_regs {
+					open_s[r], open_e[r] = -1, -2 // incoming argument, unused so far
+				}
+			}
+			blk := f.blocks[b]
+			for i in blk.first ..< blk.first + blk.n {
+				inst := &f.insts[i]
+				ops := operands(inst)
+				use_at :: proc(f: ^MFunction, open_s, open_e: ^[64]i32, r: int, p: i32) {
+					if open_s[r] == max(i32) {
+						cg_fail("regalloc: @%s: %s is read at position %d without a definition in its block", f.name, reg_name(Reg(r)), p)
+					}
+					open_e[r] = p
+				}
+				for u in ops.uses {
+					if is_physical(u) && int(u) in arg_regs {
+						use_at(f, &open_s, &open_e, int(u), i32(2 * i))
+					}
+				}
+				for r in implicit_uses(f, inst) {
+					if r in arg_regs {
+						use_at(f, &open_s, &open_e, r, i32(2 * i))
+					}
+				}
+				defs := implicit_defs(f, inst)
+				if is_physical(ops.def) && ops.def != ZERO {
+					defs += {int(ops.def)}
+				}
+				for r in defs {
+					if r in arg_regs {
+						close(&fixed, &open_s, &open_e, r)
+						open_s[r], open_e[r] = i32(2 * i + 1), i32(2 * i + 1)
+					}
+				}
+			}
+			for r in arg_regs {
+				close(&fixed, &open_s, &open_e, r)
+			}
+		}
+	}
+
+	// --- copy hints ---
+	hint_phys := make([]Reg, nv, context.temp_allocator)
+	hint_copy := make([]Reg, nv, context.temp_allocator)
+	for v in 0 ..< nv {
+		hint_phys[v], hint_copy[v] = NO_REG, NO_REG
+	}
+	for &inst in f.insts {
+		if inst.pseudo != .Mv {
+			continue
+		}
+		pair := [2][2]Reg{{inst.rd, inst.rs1}, {inst.rs1, inst.rd}}
+		for p in pair {
+			if !is_virtual(p[0]) {
+				continue
+			}
+			v := vidx(p[0])
+			if is_physical(p[1]) && hint_phys[v] == NO_REG {
+				hint_phys[v] = p[1]
+			} else if is_virtual(p[1]) && hint_copy[v] == NO_REG {
+				hint_copy[v] = p[1]
+			}
+		}
+	}
+
 	// --- linear scan ---
 	assign := make([]Reg, nv, context.temp_allocator)
 	for &a in assign {
@@ -228,8 +353,11 @@ regalloc_linear :: proc(f: ^MFunction, check: bool) -> Regalloc_Stats {
 	for r in ALLOC_INT_CALLEE { free += {int(r)} }
 	for r in ALLOC_FP_CALLER { free += {int(r)} }
 	for r in ALLOC_FP_CALLEE { free += {int(r)} }
+	free += arg_regs
 	active: [dynamic]Interval // sorted by end
 	active.allocator = context.temp_allocator
+	spilled: [dynamic]Interval
+	spilled.allocator = context.temp_allocator
 
 	for it in intervals {
 		// expire intervals that ended before this one starts
@@ -246,45 +374,68 @@ regalloc_linear :: proc(f: ^MFunction, check: bool) -> Regalloc_Stats {
 
 		fp := f.vreg_class[vidx(it.vreg)] == .Fp
 		caller := ALLOC_FP_CALLER[:] if fp else ALLOC_INT_CALLER[:]
+		args := ALLOC_FP_ARG[:] if fp else ALLOC_INT_ARG[:]
 		callee := ALLOC_FP_CALLEE[:] if fp else ALLOC_INT_CALLEE[:]
+		// May `it` take r? Free now, right class, callee-saved if it crosses
+		// a call, and no overlap with r's fixed lifetimes.
+		usable :: proc(r: Reg, it: Interval, free: Reg_Set, fixed: ^[64][dynamic]Range, fp: bool) -> bool {
+			if r == NO_REG || int(r) not_in free || (r >= 32) != fp {
+				return false
+			}
+			if it.cross && int(r) not_in CALLEE_SAVED {
+				return false
+			}
+			return !overlaps(fixed[r][:], it.start, it.end)
+		}
 		reg := NO_REG
-		if !it.cross {
-			for r in caller {
-				if int(r) in free {
+		hints := [2]Reg{hint_phys[vidx(it.vreg)], NO_REG}
+		if c := hint_copy[vidx(it.vreg)]; c != NO_REG {
+			hints[1] = assign[vidx(c)]
+		}
+		for h in hints {
+			if usable(h, it, free, &fixed, fp) {
+				reg = h
+				break
+			}
+		}
+		for list in ([3][]Reg{caller, args, callee}) {
+			if reg != NO_REG {
+				break
+			}
+			for r in list {
+				if usable(r, it, free, &fixed, fp) {
 					reg = r
 					break
 				}
 			}
 		}
 		if reg == NO_REG {
-			for r in callee {
-				if int(r) in free {
-					reg = r
-					break
-				}
-			}
-		}
-		if reg == NO_REG {
-			// spill whichever ends last: an active interval of the same class
-			// whose register this one may use, or this one
+			// spill the cheapest: an active interval of the same class whose
+			// register this one may use, or this one
 			victim := -1
 			for a, k in active {
 				if f.vreg_class[vidx(a.vreg)] != f.vreg_class[vidx(it.vreg)] {
 					continue
 				}
-				if it.cross && int(assign[vidx(a.vreg)]) not_in CALLEE_SAVED {
+				ar := assign[vidx(a.vreg)]
+				if it.cross && int(ar) not_in CALLEE_SAVED {
 					continue
 				}
-				if victim < 0 || a.end > active[victim].end {
+				if overlaps(fixed[ar][:], it.start, it.end) {
+					continue
+				}
+				if victim < 0 || a.cost < active[victim].cost {
 					victim = k
 				}
 			}
 			stats.spilled += 1
-			if victim >= 0 && active[victim].end > it.end {
+			if victim >= 0 && active[victim].cost < it.cost {
 				reg = assign[vidx(active[victim].vreg)]
 				assign[vidx(active[victim].vreg)] = NO_REG
+				append(&spilled, active[victim])
 				ordered_remove(&active, victim)
 			} else {
+				append(&spilled, it)
 				continue // this interval lives in its stack slot
 			}
 		} else {
@@ -314,16 +465,48 @@ regalloc_linear :: proc(f: ^MFunction, check: bool) -> Regalloc_Stats {
 	for r in used_callee {
 		save_slot[r] = new_frame_object(f, 8, 8)
 	}
+	// Spill slots, shared between spilled intervals that do not overlap: a
+	// linear scan over the spilled intervals in start order, reusing a slot
+	// once its last interval has ended.
 	slot := make([]u32, nv, context.temp_allocator)
 	for &s in slot {
 		s = max(u32)
 	}
-	slot_of :: proc(f: ^MFunction, slot: []u32, r: Reg) -> u32 {
-		i := r - VREG_BASE
-		if slot[i] == max(u32) {
-			slot[i] = new_frame_object(f, 8, 8)
+	{
+		slice.sort_by(spilled[:], proc(a, b: Interval) -> bool { return a.start < b.start })
+		Slot_Use :: struct {
+			obj: u32,
+			end: i32,
 		}
-		return slot[i]
+		in_use: [dynamic]Slot_Use
+		in_use.allocator = context.temp_allocator
+		free_slots: [dynamic]u32
+		free_slots.allocator = context.temp_allocator
+		for iv in spilled {
+			k := 0
+			for u in in_use {
+				if u.end < iv.start {
+					append(&free_slots, u.obj)
+				} else {
+					in_use[k] = u
+					k += 1
+				}
+			}
+			resize(&in_use, k)
+			obj: u32
+			if len(free_slots) > 0 {
+				obj = pop(&free_slots)
+			} else {
+				obj = new_frame_object(f, 8, 8)
+			}
+			slot[vidx(iv.vreg)] = obj
+			append(&in_use, Slot_Use{obj, iv.end})
+		}
+	}
+	slot_of :: proc(f: ^MFunction, slot: []u32, r: Reg) -> u32 {
+		s := slot[r - VREG_BASE]
+		assert(s != max(u32), "regalloc: spilled register without a slot")
+		return s
 	}
 	scratch :: proc(f: ^MFunction, r: Reg, pos: int) -> Reg {
 		return SCRATCH_FP[pos] if reg_class(f, r) == .Fp else SCRATCH_INT[pos]
@@ -514,4 +697,22 @@ dump_allocation :: proc(f: ^MFunction, assign: []Reg) {
 		}
 	}
 	fmt.eprintln(strings.to_string(sb))
+}
+
+@(private)
+Range :: [2]i32
+
+// True if any range in `ranges` (sorted, disjoint) overlaps [s, e].
+@(private)
+overlaps :: proc(ranges: []Range, s, e: i32) -> bool {
+	lo, hi := 0, len(ranges)
+	for lo < hi { // first range whose end >= s
+		mid := (lo + hi) / 2
+		if ranges[mid][1] < s {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo < len(ranges) && ranges[lo][0] <= e
 }

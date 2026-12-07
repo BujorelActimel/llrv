@@ -930,36 +930,61 @@ has_phis :: proc(s: ^Isel, bi: u32) -> bool {
 	return first != ir.NO_INDEX && s.f.insts[first].op == .Phi
 }
 
-// The copies for the phis of `succ` on the edge from `pred`, as a parallel
-// copy: every incoming value goes to a temporary first, so a phi that reads
-// another phi of the same block sees the old value.
+// The copies for the phis of `succ` on the edge from `pred`, with the
+// semantics of a parallel copy. A copy whose source is another phi of the
+// same block (a swap or rotation) goes through a temporary, read before any
+// phi is written; all other copies are direct, since writing the phis
+// cannot change their sources. A phi whose incoming value is itself needs
+// no copy.
 @(private)
 phi_copies :: proc(s: ^Isel, pred, succ: u32) {
 	f := s.f
 	pred_v := ir.make_value(.Block, pred)
-	temps: [dynamic]Reg
-	temps.allocator = context.temp_allocator
+	Copy :: struct {
+		dst:    Reg,
+		src:    ir.Value,
+		hazard: bool,
+		temp:   Reg,
+	}
+	copies: [dynamic]Copy
+	copies.allocator = context.temp_allocator
 	for ii := f.blocks[succ].first; ii != ir.NO_INDEX && f.insts[ii].op == .Phi; ii = f.nodes[ii].next {
 		phi := &f.insts[ii]
 		found := false
 		for k in 0 ..< ir.phi_count(phi) {
-			if ir.phi_block(f, phi, k) == pred_v {
-				v := use(s, ir.phi_value(f, phi, k))
-				t := new_vreg(s.mf, reg_class(s.mf, v))
-				push(s.mf, mk_mv(t, v))
-				append(&temps, t)
-				found = true
-				break
+			if ir.phi_block(f, phi, k) != pred_v {
+				continue
 			}
+			v := ir.phi_value(f, phi, k)
+			found = true
+			if v == ir.make_value(.Inst, ii) {
+				break // the phi's own value: nothing to copy
+			}
+			hazard := ir.value_tag(v) == .Inst && f.insts[ir.value_index(v)].op == .Phi &&
+				f.nodes[ir.value_index(v)].block == succ
+			append(&copies, Copy{dst = s.vreg_of[ii], src = v, hazard = hazard, temp = NO_REG})
+			break
 		}
 		if !found {
 			isel_fail(s, "phi without an entry for one of its predecessors")
 		}
 	}
-	k := 0
-	for ii := f.blocks[succ].first; ii != ir.NO_INDEX && f.insts[ii].op == .Phi; ii = f.nodes[ii].next {
-		push(s.mf, mk_mv(s.vreg_of[ii], temps[k]))
-		k += 1
+	for &c in copies {
+		if c.hazard {
+			r := use(s, c.src)
+			c.temp = new_vreg(s.mf, reg_class(s.mf, r))
+			push(s.mf, mk_mv(c.temp, r))
+		}
+	}
+	for c in copies {
+		if !c.hazard {
+			push(s.mf, mk_mv(c.dst, use(s, c.src)))
+		}
+	}
+	for c in copies {
+		if c.hazard {
+			push(s.mf, mk_mv(c.dst, c.temp))
+		}
 	}
 }
 

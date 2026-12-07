@@ -65,7 +65,7 @@ Biggest uncertainty: how close simple passes get to LLVM -O1's instcombine, SROA
 3. ~~`undef` support~~ (Dec 5; `LLVM_PREPASS=mem2reg` test mode).
 4. ~~Runtime proxy~~ (Dec 5; `make bench-insns`).
 5. ~~First linear-scan allocator~~ (Dec 5; `-regalloc=naive|linear`, `-naive-funcs=`, checker in debug builds).
-6. **Allocator, round 2** (next): spill cost instead of "ends last", live-range splitting, spill-slot sharing and placement, a0-a7 / fa0-fa7 allocatable. Target: SSA input at least as good as today's input. Then profile regalloc time.
+6. **Allocator, round 2.** Done 2026-12-06: a0-a7 / fa0-fa7 allocatable, copy hints, spill slot sharing, frame ordered by accesses, direct phi copies, spill cost. Proxy geomean 22.7% -> 27.3% (unoptimized IR), 10.0% -> 16.9% (SSA input). Still open: lifetime intervals with holes, splitting, copy coalescing (what SSA input needs; `measurements.md`), and profiling regalloc time.
 7. **isel patterns** (above), one at a time, each with its proxy number.
 8. **mem2reg** (Mihai): dominator tree, phi placement (Cytron et al., or Braun et al.), renaming; compared against `LLVM_PREPASS=mem2reg`.
 9. **Gap-report tooling**: our IR vs `opt` per pass and per function (instruction, load, store, phi counts), so the passes have a to-do list.
