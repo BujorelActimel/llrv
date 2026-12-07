@@ -118,3 +118,8 @@ Older entries in this file and in `measurements.md` name the scripts that were c
 **Checked.** All 36 corpus files after `opt -passes=mem2reg` compile, round-trip exactly (`make roundtrip CORPUS=build/m2r`), and the program tests pass on them: `make test-ll test-lua test-sqlite LLVM_PREPASS=mem2reg` (identical `speedtest1 --verify` hash).
 
 **Consequence.** `LLVM_PREPASS=<opt pipeline>` (Makefile, tools/common `llrv_cmd`) runs the program tests on opt-processed input; the clang reference still compiles the original `.ll`.
+
+## 2026-12-07: switch lowering
+
+- Dense switches (at least 4 cases, case range at most 10x the case count, LLVM's default thresholds) become a jump table: 8-byte absolute block addresses in `.rodata`, one `R_RISCV_64` each against the function symbol, addressed with `auipc`+`addi` (`PCREL_HI20`/`LO12_I`), then `ld` and `jr`. Same form as LLVM for non-PIC medany, and within the census relocation set. Relative 4-byte entries would halve the table but need `ADD32`/`SUB32` relocations across sections.
+- Other switches: binary search over the sorted case values (signed compares; values are sign-extended), `beq` chains of at most 3 at the leaves. No clustering of a sparse switch into dense parts yet; add it if a measured switch needs it.

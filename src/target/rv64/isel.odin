@@ -14,6 +14,7 @@ package rv64
 // bits.
 
 import "core:fmt"
+import "core:slice"
 import "core:strings"
 
 import "../../ir"
@@ -1554,13 +1555,114 @@ select_gep :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
 @(private)
 select_switch :: proc(s: ^Isel, inst: ^ir.Inst, bi: u32) {
 	f := s.f
-	c := use(s, ir.switch_cond(f, inst))
-	for k in 0 ..< ir.switch_cases(inst) {
-		target := edge_target(s, bi, ir.value_index(ir.switch_case_block(f, inst, k)))
-		v := use(s, ir.switch_case_value(f, inst, k))
-		push(s.mf, mk_branch(.Beq, c, v, target))
+	Case :: Switch_Case
+	// one machine target per IR successor (an edge block when it has phis)
+	targets := make(map[u32]u32, context.temp_allocator)
+	target :: proc(s: ^Isel, targets: ^map[u32]u32, bi, succ: u32) -> u32 {
+		if t, ok := targets[succ]; ok {
+			return t
+		}
+		t := edge_target(s, bi, succ)
+		targets[succ] = t
+		return t
 	}
-	push(s.mf, mk_j(edge_target(s, bi, ir.value_index(ir.switch_default(f, inst)))))
+	n := int(ir.switch_cases(inst))
+	cases := make([]Case, n, context.temp_allocator)
+	for k in 0 ..< n {
+		v, ok := const_imm(s, ir.switch_case_value(f, inst, u32(k)))
+		if !ok {
+			isel_fail(s, "switch case value is not an integer constant")
+		}
+		cases[k] = {v, target(s, &targets, bi, ir.value_index(ir.switch_case_block(f, inst, u32(k))))}
+	}
+	default_t := target(s, &targets, bi, ir.value_index(ir.switch_default(f, inst)))
+	slice.sort_by(cases, proc(a, b: Case) -> bool { return a.v < b.v })
+	c := use(s, ir.switch_cond(f, inst))
+	if n == 0 {
+		push(s.mf, mk_j(default_t))
+		return
+	}
+
+	// Dense: a jump table (LLVM's defaults: at least 4 cases, density at
+	// least 10%). Values are sign-extended, so c - lo is in [0, range) exactly
+	// when lo <= c <= hi; one unsigned compare checks both ends.
+	lo, hi := cases[0].v, cases[n - 1].v
+	span := u64(hi) - u64(lo) // hi >= lo
+	if n >= JT_MIN_CASES && span < u64(10 * n) && span < 1 << 16 && lo != min(i64) {
+		count := int(span) + 1
+		tbl := make([]u32, count, context.allocator)
+		for &t in tbl {
+			t = default_t
+		}
+		for cs in cases {
+			tbl[u64(cs.v) - u64(lo)] = cs.t
+		}
+		sym: obj.Symbol_Id
+		{
+			context.allocator = s.cg.alloc
+			name := fmt.aprintf(".LJTI%d_%d", s.mf.id, len(s.mf.jump_tables))
+			sym = obj.add_symbol(s.cg.o, name, 0, 0)
+		}
+		idx := add_const(s, c, -lo)
+		bound := new_vreg(s.mf, .Int)
+		push(s.mf, mk_li(bound, i64(count)))
+		push(s.mf, mk_branch(.Bgeu, idx, bound, default_t))
+		off := new_vreg(s.mf, .Int)
+		push(s.mf, mk_i(.Slli, off, idx, 3))
+		base := new_vreg(s.mf, .Int)
+		push(s.mf, mk_la(base, sym))
+		addr := new_vreg(s.mf, .Int)
+		push(s.mf, mk_r(.Add, addr, base, off))
+		dest := new_vreg(s.mf, .Int)
+		push(s.mf, mk_i(.Ld, dest, addr, 0))
+		jt := BLANK
+		jt.pseudo, jt.rs1, jt.imm = .Jt, dest, i64(len(s.mf.jump_tables))
+		append(&s.mf.jump_tables, Jump_Table{sym, tbl})
+		push(s.mf, jt)
+		return
+	}
+	switch_tree(s, c, cases, default_t)
+}
+
+@(private)
+JT_MIN_CASES :: 4
+
+@(private)
+Switch_Case :: struct {
+	v: i64,
+	t: u32, // machine block
+}
+
+// Sparse switch: a binary search over the sorted cases (signed compares
+// on the sign-extended values), with short beq chains at the leaves. The
+// right half of each split goes into a new block after the function's
+// blocks; the left half continues in the current one.
+@(private)
+switch_tree :: proc(s: ^Isel, c: Reg, cases: []Switch_Case, default_t: u32) {
+	if len(cases) <= 3 {
+		for cs in cases {
+			push(s.mf, mk_branch(.Beq, c, use_imm_reg(s, cs.v), cs.t))
+		}
+		push(s.mf, mk_j(default_t))
+		return
+	}
+	mid := len(cases) / 2
+	right := new_block(s.mf)
+	push(s.mf, mk_branch(.Bge, c, use_imm_reg(s, cases[mid].v), right))
+	switch_tree(s, c, cases[:mid], default_t)
+	start_block(s, right)
+	switch_tree(s, c, cases[mid:], default_t)
+}
+
+// A register holding the constant k (zero, or a new li).
+@(private)
+use_imm_reg :: proc(s: ^Isel, k: i64) -> Reg {
+	if k == 0 {
+		return ZERO
+	}
+	r := new_vreg(s.mf, .Int)
+	push(s.mf, mk_li(r, k))
+	return r
 }
 
 // --- floating point ---

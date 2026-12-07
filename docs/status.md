@@ -1,6 +1,6 @@
 # Status and next steps
 
-Last updated: 2026-12-07. Details of every number are in `measurements.md`, design choices in `decisions.md`, the code generation plan in `codegen-roadmap.md`, the guide for writing passes in `passes.md`.
+Last updated: 2026-12-07 (evening). Details of every number are in `measurements.md`, design choices in `decisions.md`, the code generation plan in `codegen-roadmap.md`, the guide for writing passes in `passes.md`.
 
 ## Where the project stands
 
@@ -35,12 +35,13 @@ What exists: parser, IR (now with `undef`), verifier, printer; RV64IMD encoder; 
 |---|---|---|
 | clang -O0 | 56% | 47-69% |
 | llrv, naive allocator | about 5% | 3-12% |
-| llrv, linear scan (today's input) | **35.9%** | 25-60% |
-| llrv, linear scan on LLVM-mem2reg input | 18.6% | 9-45% |
+| llrv, linear scan (today's input) | 52.5% | 40-67% |
+| llrv, linear scan on LLVM-mem2reg input | **71.5%** | 64-79% |
+| LLVM backend only (clang -O1 without IR passes) on the same mem2reg input | 93.2% | 89-102% |
 
 - sqlite3 `.text`: 1.1 MB (naive 7.5 MB, clang -O1 1.0 MB). Peak RSS 71 MB (clang -O1: 352 MB).
-- **Why still below clang -O0** (which also keeps variables in memory): stack-slot folding, compare-and-branch fusion, immediate forms and a0-a7 allocation are done (Dec 6-7); what remains is mostly the allocator (spilled values are spilled whole, no splitting or coalescing) and global addresses still taking a separate `auipc`+`addi` per block.
-- **Why SSA input is worse for Lua** (expected for basic linear scan): in `luaV_execute` many values stay live across the VM loop; one interval per value without splitting spills them whole, every use reloads, every definition stores, and the frame grows to 9.9 KB, so about 3,100 accesses need the slow large-offset sequence. Splitting is the known fix (Wimmer and Franz). This matters most: SSA input is what mem2reg produces.
+- **The gap is in the backend, not the middle-end** (Dec 7): LLVM's backend alone, on IR that only went through mem2reg, reaches 93% of full clang -O1. So the middle-end passes are worth at most about 7 points in this proxy, and llrv at 76.7% of LLVM's backend has most of its gap there. This reverses the earlier assumption that mem2reg plus core passes would give the big jumps; mem2reg is still required (it produces the SSA input), but code quality after it is a backend question.
+- SSA input used to be worse than unoptimized input for Lua (one interval per value, phi copies spilled). Fixed on Dec 7 by lifetime holes and copy coalescing; the remaining big Lua item was the switch lowering (a linear compare chain for the 83-way opcode dispatch), now jump tables.
 - The proxy counts instructions, not time. Our extra instructions are mostly loads and stores, which cost more than ALU operations on the in-order U74, so the real gap on the board may be somewhat larger until values live in registers.
 
 ## How we get to the target (80% of -O1)
@@ -67,7 +68,8 @@ Biggest uncertainty: how close simple passes get to LLVM -O1's instcombine, SROA
 5. ~~First linear-scan allocator~~ (Dec 5; `-regalloc=naive|linear`, `-naive-funcs=`, checker in debug builds).
 6. **Allocator, round 2.** Done 2026-12-06: a0-a7 / fa0-fa7 allocatable, copy hints, spill slot sharing, frame ordered by accesses, direct phi copies, spill cost. Proxy geomean 22.7% -> 27.3% (unoptimized IR), 10.0% -> 16.9% (SSA input). Still open: lifetime intervals with holes, splitting, copy coalescing (what SSA input needs; `measurements.md`), and profiling regalloc time.
 7. ~~isel patterns~~ (Dec 7): zero register, constant reuse, immediate forms, address folding into loads/stores, compare-and-branch fusion. Proxy 27.3% -> 35.9% (unopt), 16.9% -> 18.6% (SSA). Possible follow-ups: `%pcrel_lo` folding of global addresses into the access, jump tables.
-7b. **Allocator, round 3**: lifetime holes, splitting, copy coalescing. This is now the main lever for SSA input (Lua on SSA input is 9-21%).
+7b. ~~Allocator round 3~~ (Dec 7): lifetime holes, copy coalescing, jump tables and binary-search switches, real loop depths. SSA input 18.6% -> 71.5%. Still open: live-range splitting, rematerialization of constants instead of spilling, spill reload forwarding.
+7c. **Find the remaining backend gap** (llrv at 76.7% of LLVM's backend on the same input): compare hot functions against `llc` output, one pattern at a time.
 8. **mem2reg** (Mihai): dominator tree, phi placement (Cytron et al., or Braun et al.), renaming; compared against `LLVM_PREPASS=mem2reg`.
 9. **Gap-report tooling**: our IR vs `opt` per pass and per function (instruction, load, store, phi counts), so the passes have a to-do list.
 10. **Core passes** (Mihai, M4), presets and the ablation script.
@@ -80,4 +82,4 @@ Biggest uncertainty: how close simple passes get to LLVM -O1's instcombine, SROA
 - Thesis compile-time numbers need a quiet Linux machine.
 - Allocator bugs are the hardest to bisect: keep the checker on in debug builds, `-naive-funcs=` and `-regalloc=naive` as fallbacks, and run the suite on both inputs (`LLVM_PREPASS=mem2reg`).
 - Feature freeze March 15 applies to passes too; the passes need roughly February to mid-March.
-- Not implemented and not needed by the corpus yet: jump tables for dense switches, `[2 x i64]` in phis, returning FP pairs, `poison`. They fail loudly if they appear.
+- Not implemented and not needed by the corpus yet: `[2 x i64]` in phis, returning FP pairs, `poison`. They fail loudly if they appear.

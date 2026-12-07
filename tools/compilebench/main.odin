@@ -1,23 +1,23 @@
 package main
 
-// Compile-time benchmark of what llrv can do so far, against LLVM on the
-// same inputs. Wall time per command, minimum over N runs; peak memory for
-// the largest file through /usr/bin/time.
+// Compile-time benchmark (CLAUDE.md, section 6): every corpus .ll to a .o,
+// llrv against clang -O0 -c and clang -O1 -c on the same files. Wall time
+// per command, minimum over N runs; totals per program, the largest file
+// (sqlite3.ll) alone, and the same numbers net of process start-up.
 //
-//   1. parse: llrv parsing every corpus .ll (no output) vs llvm-as (parse,
-//      verify, write bitcode), with clang -O0 / -O1 -c (the thesis
-//      baseline) for scale;
-//   2. data-only modules (corpus files with function bodies removed, see
-//      tools/datatest): llrv vs llc -O0, .ll to .o. Both produce identical
-//      objects (make test-data), so this is like for like;
-//   3. llrv's phase breakdown (-time) and peak memory on sqlite3.ll;
-//   4. -O0 on functions: a generated module made only of what llrv can
-//      compile so far (functions returning constants of every kind, plus
-//      globals), at two sizes: llrv vs llc -O0 vs clang -O0, time and .text
-//      size. Synthetic; says nothing yet about real programs.
+// Rows:
+//   - llrv on the census .ll (clang's unoptimized IR), what the thesis
+//     headline compares;
+//   - llrv on the same files after `opt -passes=mem2reg` (SSA input, the
+//     code-quality configuration of insncount). The opt run is not timed:
+//     it stands in for llrv's own mem2reg, which does not exist yet;
+//   - clang -O0 -c and clang -O1 -c on the census .ll (the baselines).
+// Then llrv's phase breakdown (-time) and peak memory on sqlite3.ll.
+//
+// llrv has no middle-end passes yet, so "llrv vs clang -O1" compares a
+// backend-only compiler with LLVM's full pipeline. Report it as that.
 //
 // Usage: compilebench [runs]   (default 5; run through `make bench-compile`)
-// Needs the census corpus and `make test-data` (for the data-only files).
 // Indicative unless run on a quiet machine.
 
 import "core:fmt"
@@ -31,19 +31,18 @@ import "../common"
 
 Row :: struct {
 	name:  string,
-	total: f64, // ms, sum over files of per-file minimum
-	big:   f64, // ms, sqlite3.ll
-	files: int,
-	start: f64, // ms, the same binary's start-up: min wall of a no-op invocation
+	ms:    [Program]f64, // sum over the program's files of per-file minimum
+	files: [Program]int,
+	big:   f64, // sqlite3.ll
+	start: f64, // the binary's start-up: min wall of a no-op invocation
 }
 
-// On some machines starting a process costs tens of milliseconds (security
-// software checking every exec), and the cost differs per binary. It
-// dominates small files, so the net columns subtract, per file, the start-up
-// of the same binary run with a no-op argument (--version / --help).
-start_ms :: proc(cmd: []string) -> f64 {
-	return min_ms(cmd, 15)
+Program :: enum {
+	Lua,
+	Sqlite,
 }
+
+PROGRAM_NAMES := [Program]string{.Lua = "Lua (33 files)", .Sqlite = "SQLite (3 files)"}
 
 // Minimum wall time of a command over `runs` runs, in ms.
 min_ms :: proc(cmd: []string, runs: int) -> f64 {
@@ -62,22 +61,26 @@ min_ms :: proc(cmd: []string, runs: int) -> f64 {
 	return best
 }
 
-// Times one command shape over all files; mk builds the command for a file.
-measure :: proc(name: string, files: []string, runs: int, start: []string, mk: proc(f: string) -> []string) -> Row {
-	row := Row{name = name, start = start_ms(start)}
-	for f in files {
-		ms := min_ms(mk(f), runs)
-		row.total += ms
-		row.files += 1
-		if common.stem_of(f) == "sqlite3" {
+Input :: struct {
+	ll:   string,
+	prog: Program,
+}
+
+// Times one command shape over all inputs; mk builds the command.
+measure :: proc(name: string, inputs: []Input, runs: int, start: []string, mk: proc(in_: Input) -> []string) -> Row {
+	row := Row{name = name, start = min_ms(start, 15)}
+	for x in inputs {
+		ms := min_ms(mk(x), runs)
+		row.ms[x.prog] += ms
+		row.files[x.prog] += 1
+		if common.stem_of(x.ll) == "sqlite3" {
 			row.big = ms
 		}
 	}
 	return row
 }
 
-// Peak resident memory of one command in MB, via /usr/bin/time (-l on
-// macOS, -v on Linux).
+// Peak resident memory of one command in MB, via /usr/bin/time.
 peak_mb :: proc(cmd: []string) -> f64 {
 	full: [dynamic]string
 	when ODIN_OS == .Darwin {
@@ -104,35 +107,32 @@ peak_mb :: proc(cmd: []string) -> f64 {
 	return -1
 }
 
-LLRV: string
-
 // A heap copy of the arguments, so command builders can return it.
 args :: proc(a: ..string) -> []string {
 	return slice.clone(a)
 }
-CLANG_FLAGS: []string
 
-// Right-aligned number with one decimal.
+o_path :: proc(in_: Input, tag: string) -> string {
+	return common.path(common.repo("build", "compilebench"), fmt.aprintf("%s_%s.o", common.stem_of(in_.ll), tag))
+}
+
+prepass_path :: proc(ll: string) -> string {
+	return common.path(common.repo("build", "compilebench", "prepass"), common.cat(common.stem_of(ll), ".ll"))
+}
+
+clang_cmd :: proc(opt: string, in_: Input) -> []string {
+	cmd: [dynamic]string
+	append(&cmd, common.clang())
+	append(&cmd, ..common.CORPUS_FLAGS)
+	append(&cmd, opt, "-c", in_.ll, "-o", o_path(in_, opt))
+	return cmd[:]
+}
+
+LLRV: string
+
 num :: proc(v: f64, width: int, suffix := "") -> string {
 	s := fmt.tprintf("%.1f%s", v, suffix)
 	return fmt.tprintf("%s%s", strings.repeat(" ", max(0, width - len(s)), context.temp_allocator), s)
-}
-
-// Wall time as measured, and net of the binary's start-up (per file).
-print_rows :: proc(title: string, rows: []Row, ref: int) {
-	fmt.printfln("\n== %s", title)
-	fmt.printfln("%-34s %8s %11s %11s %7s %11s %11s %7s", "", "start", "corpus", "net", "net/ref", "sqlite3", "net", "net/ref")
-	net :: proc(r: Row) -> (f64, f64) {
-		return r.total - r.start * f64(r.files), r.big - r.start
-	}
-	ref_total, ref_big := net(rows[ref])
-	for r, i in rows {
-		t, b := net(r)
-		mark := "  (ref)" if i == ref else ""
-		fmt.printfln("%-34s %s %s %s %s %s %s %s%s", r.name, num(r.start, 8),
-			num(r.total, 11), num(t, 11), num(t / ref_total, 6, "x"),
-			num(r.big, 11), num(b, 11), num(b / ref_big, 6, "x"), mark)
-	}
 }
 
 main :: proc() {
@@ -145,157 +145,101 @@ main :: proc() {
 		runs = n
 	}
 	LLRV = common.env("LLRV", common.repo("build", "llrv"))
-	llc := common.env("LLC", "llc")
-	llvm_as := common.env("LLVM_AS", "llvm-as")
-	corpus := common.find_files(common.repo("census", "work", "out"), ".ll")
-	data_dir := common.repo("build", "data", "corpus")
-	data_only := common.find_files(data_dir, ".ll") if os.is_dir(data_dir) else nil
-	if len(corpus) == 0 || len(data_only) == 0 {
-		common.die("compilebench: needs the census corpus and `make test-data` first")
+	corpus := common.repo("census", "work", "out")
+	if !os.is_dir(corpus) {
+		common.die("compilebench: no census corpus at %s", corpus)
 	}
-	out := common.fresh_dir(common.repo("build", "compilebench"))
-	o_path :: proc(f: string) -> string {
-		return common.path(common.repo("build", "compilebench"), common.cat(common.stem_of(f), ".o"))
+	common.fresh_dir(common.repo("build", "compilebench"))
+	common.mkdir(common.repo("build", "compilebench", "prepass"))
+	inputs: [dynamic]Input
+	for ll in common.find_files(common.path(corpus, "lua", "ll"), ".ll") {
+		append(&inputs, Input{ll, .Lua})
 	}
-	CLANG_FLAGS = common.CORPUS_FLAGS
+	for ll in common.find_files(common.path(corpus, "sqlite", "ll"), ".ll") {
+		append(&inputs, Input{ll, .Sqlite})
+	}
+	// SSA inputs (not timed)
+	opt := common.env("OPT", "opt")
+	for x in inputs {
+		common.must(opt, "-passes=mem2reg", "-S", x.ll, "-o", prepass_path(x.ll))
+	}
 
-	fmt.printfln("runs per command: %d (minimum taken); files: %d; times in ms", runs, len(corpus))
-	fmt.println("start = the binary's start-up (min wall of a no-op run); net = wall minus start-up per file")
+	fmt.printfln("runs per command: %d (minimum taken); %d files; times in ms", runs, len(inputs))
+	fmt.println("net = wall minus the binary's start-up (min wall of a no-op run), per file")
 	fmt.printfln("llrv: %s", LLRV)
 	fmt.print(common.head(common.must(common.clang(), "--version"), 1))
 
-	// 1. parse
-	parse := []Row{
-		measure("llrv parse (no verify)", corpus, runs, args(LLRV, "--help"), proc(f: string) -> []string {
-			return args(LLRV, f, "--no-verify")
+	rows := []Row{
+		measure("llrv", inputs[:], runs, args(LLRV, "--help"), proc(x: Input) -> []string {
+			return args(LLRV, x.ll, "-o", o_path(x, "llrv"))
 		}),
-		measure("llrv parse + verify", corpus, runs, args(LLRV, "--help"), proc(f: string) -> []string {
-			return args(LLRV, f, "--verify")
+		measure("llrv, mem2reg input", inputs[:], runs, args(LLRV, "--help"), proc(x: Input) -> []string {
+			return args(LLRV, prepass_path(x.ll), "-o", o_path(x, "llrv_ssa"))
 		}),
-		measure("llvm-as (parse, verify, bitcode)", corpus, runs, args(llvm_as, "--version"), proc(f: string) -> []string {
-			return args(common.env("LLVM_AS", "llvm-as"), f, "-o", "/dev/null")
+		measure("clang -O0 -c", inputs[:], runs, args(common.clang(), "--version"), proc(x: Input) -> []string {
+			return clang_cmd("-O0", x)
 		}),
-		measure("clang -O0 -c (full compile)", corpus, runs, args(common.clang(), "--version"), proc(f: string) -> []string {
-			cmd: [dynamic]string
-			append(&cmd, common.clang())
-			append(&cmd, ..CLANG_FLAGS)
-			append(&cmd, "-O0", "-c", f, "-o", o_path(f))
-			return cmd[:]
-		}),
-		measure("clang -O1 -c (full compile)", corpus, runs, args(common.clang(), "--version"), proc(f: string) -> []string {
-			cmd: [dynamic]string
-			append(&cmd, common.clang())
-			append(&cmd, ..CLANG_FLAGS)
-			append(&cmd, "-O1", "-c", f, "-o", o_path(f))
-			return cmd[:]
+		measure("clang -O1 -c", inputs[:], runs, args(common.clang(), "--version"), proc(x: Input) -> []string {
+			return clang_cmd("-O1", x)
 		}),
 	}
-	print_rows("parsing the full corpus (llrv cannot compile functions yet)", parse, 2)
+	O0, O1 :: 2, 3
 
-	// 2. data-only modules
-	data := []Row{
-		measure("llrv .ll -> .o", data_only, runs, args(LLRV, "--help"), proc(f: string) -> []string {
-			return args(LLRV, f, "-o", o_path(f))
-		}),
-		measure("llc -O0 .ll -> .o", data_only, runs, args(llc, "--version"), proc(f: string) -> []string {
-			return args(common.env("LLC", "llc"), "-O0", "-filetype=obj", "-mtriple=riscv64-unknown-linux-musl",
-				"-mattr=+m,+d,-relax", "-relocation-model=static", "-code-model=medium", f, "-o", o_path(f))
-		}),
+	for net in ([]bool{false, true}) {
+		fmt.printfln("\n== %s", "net of start-up" if net else "wall time")
+		fmt.printf("%-22s %8s", "", "start")
+		for p in Program {
+			fmt.printf(" %16s %8s %8s", PROGRAM_NAMES[p], "O1/x", "O0/x")
+		}
+		fmt.printfln(" %12s %8s %8s", "sqlite3.ll", "O1/x", "O0/x")
+		val :: proc(r: Row, p: Program, net: bool) -> f64 {
+			return r.ms[p] - (r.start * f64(r.files[p]) if net else 0)
+		}
+		big :: proc(r: Row, net: bool) -> f64 {
+			return r.big - (r.start if net else 0)
+		}
+		for r in rows {
+			fmt.printf("%-22s %s", r.name, num(r.start, 8))
+			for p in Program {
+				v := val(r, p, net)
+				fmt.printf(" %s %s %s", num(v, 16), num(val(rows[O1], p, net) / v, 7, "x"), num(val(rows[O0], p, net) / v, 7, "x"))
+			}
+			b := big(r, net)
+			fmt.printfln(" %s %s %s", num(b, 12), num(big(rows[O1], net) / b, 7, "x"), num(big(rows[O0], net) / b, 7, "x"))
+		}
 	}
-	print_rows("data-only modules, .ll to .o (identical output)", data, 1)
+	fmt.println("(O1/x = time of clang -O1 / time of x: how many times faster than clang -O1)")
 
-	// 4. -O0 on functions (synthetic)
-	fmt.println("\n== -O0, generated modules of functions llrv supports (synthetic)")
-	fmt.printfln("%-34s %8s %11s %11s %11s", "", "start", "wall", "net", ".text KB")
-	for n in ([]int{5000, 50000}) {
-		ll := common.path(out, fmt.aprintf("synth_%d.ll", n))
-		common.write_text(ll, synth_module(n))
-		fmt.printfln("-- %d functions, %d KB of IR", n, len(common.read_text(ll)) / 1024)
-		Cmd :: struct {
-			name:  string,
-			start: []string,
-			run:   []string,
-			obj:   string,
-		}
-		o1 := common.path(out, fmt.aprintf("synth_%d_llrv.o", n))
-		o2 := common.path(out, fmt.aprintf("synth_%d_llc.o", n))
-		o3 := common.path(out, fmt.aprintf("synth_%d_clang.o", n))
-		clang_cmd: [dynamic]string
-		append(&clang_cmd, common.clang())
-		append(&clang_cmd, ..CLANG_FLAGS)
-		append(&clang_cmd, "-O0", "-c", ll, "-o", o3)
-		cmds := []Cmd{
-			{"llrv .ll -> .o", args(LLRV, "--help"), args(LLRV, ll, "-o", o1), o1},
-			{"llc -O0 .ll -> .o", args(llc, "--version"), args(llc, "-O0", "-filetype=obj", "-mtriple=riscv64-unknown-linux-musl",
-				"-mattr=+m,+d,-relax", "-relocation-model=static", "-code-model=medium", ll, "-o", o2), o2},
-			{"clang -O0 -c", args(common.clang(), "--version"), clang_cmd[:], o3},
-		}
-		for c in cmds {
-			st := start_ms(c.start)
-			wall := min_ms(c.run, runs)
-			fmt.printfln("%-34s %s %s %s %s", c.name, num(st, 8), num(wall, 11), num(wall - st, 11), num(text_kb(c.obj), 11))
-		}
-		fmt.println("llrv phases (-time, one run):")
-		fmt.print(common.run({LLRV, ll, "-o", o1, "-time"}).stderr)
-	}
-
-	// 3. llrv phases and peak memory on sqlite3.ll
-	big: string
-	for f in corpus {
-		if common.stem_of(f) == "sqlite3" {
-			big = f
+	sq: string
+	for x in inputs {
+		if common.stem_of(x.ll) == "sqlite3" {
+			sq = x.ll
 		}
 	}
-	big_data := common.path(data_dir, "sqlite3.ll")
-	fmt.println("\n== llrv phases, sqlite3.ll (parse only, -time, one run)")
-	fmt.print(common.run({LLRV, big, "--no-verify", "-time"}).stderr)
-	fmt.println("\n== llrv phases, sqlite3.ll data-only (.ll -> .o, -time, one run)")
-	fmt.print(common.run({LLRV, big_data, "-o", common.path(out, "sqlite3_data.o"), "-time"}).stderr)
+	scratch := common.repo("build", "compilebench", "x.o")
+	fmt.println("\n== llrv phases, sqlite3.ll (-time, best of the runs by total)")
+	for name, input in ([2]string{"unoptimized input", "mem2reg input"}) {
+		ll := sq if input == 0 else prepass_path(sq)
+		best, best_out := max(f64), ""
+		for _ in 0 ..< runs {
+			out := common.run({LLRV, ll, "-o", scratch, "-time"}).stderr
+			for line in strings.split_lines(out) {
+				if strings.has_prefix(line, "total") {
+					v, _ := strconv.parse_f64(strings.fields(line)[1])
+					if v < best {
+						best, best_out = v, out
+					}
+				}
+			}
+		}
+		fmt.printfln("-- %s", name)
+		fmt.print(best_out)
+	}
 
 	fmt.println("\n== peak memory, sqlite3.ll (MB)")
-	fmt.printfln("%-34s %s", "llrv parse", num(peak_mb({LLRV, big, "--no-verify"}), 8))
-	fmt.printfln("%-34s %s", "llvm-as", num(peak_mb({llvm_as, big, "-o", "/dev/null"}), 8))
-	clang_o1: [dynamic]string
-	append(&clang_o1, common.clang())
-	append(&clang_o1, ..CLANG_FLAGS)
-	append(&clang_o1, "-O1", "-c", big, "-o", common.path(out, "sqlite3_o1.o"))
-	fmt.printfln("%-34s %s", "clang -O1 -c", num(peak_mb(clang_o1[:]), 8))
-	fmt.printfln("%-34s %s", "llrv data-only .ll -> .o", num(peak_mb({LLRV, big_data, "-o", common.path(out, "d.o")}), 8))
-	fmt.printfln("%-34s %s", "llc -O0 data-only .ll -> .o", num(peak_mb({llc, "-O0", "-filetype=obj", "-mtriple=riscv64-unknown-linux-musl",
-		"-mattr=+m,+d,-relax", "-relocation-model=static", "-code-model=medium", big_data, "-o", common.path(out, "d_llc.o")}), 8))
-}
-
-// A module of n functions returning constants (i32, i64, double, float,
-// zeroext i8, ptr to a global, void), with a global per 16 functions.
-synth_module :: proc(n: int) -> string {
-	sb := strings.builder_make()
-	strings.write_string(&sb, "target datalayout = \"e-m:e-p:64:64-i64:64-i128:128-n32:64-S128\"\n")
-	strings.write_string(&sb, "target triple = \"riscv64-unknown-linux-musl\"\n\n")
-	for i in 0 ..< n {
-		if i % 16 == 0 {
-			fmt.sbprintf(&sb, "@g%d = internal global i64 %d, align 8\n", i / 16, i)
-		}
-		switch i % 7 {
-		case 0: fmt.sbprintf(&sb, "define dso_local signext i32 @f%d() {{\n  ret i32 %d\n}}\n", i, i * 7919)
-		case 1: fmt.sbprintf(&sb, "define dso_local i64 @f%d() {{\n  ret i64 %d\n}}\n", i, i64(i) * 0x123456789)
-		case 2: fmt.sbprintf(&sb, "define dso_local double @f%d() {{\n  ret double %d.5\n}}\n", i, i)
-		case 3: fmt.sbprintf(&sb, "define dso_local float @f%d() {{\n  ret float 2.500000e-01\n}}\n", i)
-		case 4: fmt.sbprintf(&sb, "define dso_local zeroext i8 @f%d() {{\n  ret i8 %d\n}}\n", i, i % 256 - 128)
-		case 5: fmt.sbprintf(&sb, "define dso_local ptr @f%d() {{\n  ret ptr @g%d\n}}\n", i, i / 16)
-		case 6: fmt.sbprintf(&sb, "define dso_local void @f%d() {{\n  ret void\n}}\n", i)
-		}
-	}
-	return strings.to_string(sb)
-}
-
-// Size of .text in KB (llvm-readelf -S).
-text_kb :: proc(obj: string) -> f64 {
-	for line in strings.split_lines(common.must(common.llvm_readelf(), "-S", "-W", obj)) {
-		name, fields := common.section_header_fields(line)
-		if name == ".text" && len(fields) >= 5 {
-			v, _ := strconv.parse_u64(fields[4], 16)
-			return f64(v) / 1024
-		}
-	}
-	return -1
+	fmt.printfln("%-22s %s", "llrv", num(peak_mb({LLRV, sq, "-o", scratch}), 8))
+	fmt.printfln("%-22s %s", "llrv, mem2reg input", num(peak_mb({LLRV, prepass_path(sq), "-o", scratch}), 8))
+	big_in := Input{sq, .Sqlite}
+	fmt.printfln("%-22s %s", "clang -O0 -c", num(peak_mb(clang_cmd("-O0", big_in)), 8))
+	fmt.printfln("%-22s %s", "clang -O1 -c", num(peak_mb(clang_cmd("-O1", big_in)), 8))
 }

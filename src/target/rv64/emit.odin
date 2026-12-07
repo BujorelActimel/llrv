@@ -35,6 +35,7 @@ package rv64
 
 import "core:encoding/endian"
 import "core:fmt"
+import "core:mem"
 
 import "../../obj"
 
@@ -44,6 +45,9 @@ Emitter :: struct {
 	n_labels: u32, // .Lpcrel_hiN counter, per object like the assembler's
 	fixups:   [dynamic]Fixup,
 	finished: bool,
+	alloc:    mem.Allocator, // module lifetime: symbol names, jump table section
+	rodata:   obj.Section_Id,
+	has_rodata: bool,
 }
 
 Fixup_Kind :: enum u8 {
@@ -286,7 +290,7 @@ inst_size :: proc(inst: ^MInst, block: u32, form: Branch_Form = .Short) -> u64 {
 			return 4 if form == .Short else 8
 		}
 		return 4
-	case .Call_Ind, .Mv, .Ret:
+	case .Call_Ind, .Mv, .Ret, .Jt:
 		return 4
 	}
 	unreachable()
@@ -467,11 +471,30 @@ emit_function :: proc(e: ^Emitter, f: ^MFunction) {
 				unreachable() // handled above
 			case .Ret:
 				word(e, .Jalr, 0, reg_num(RA), 0, 0)
+			case .Jt:
+				word(e, .Jalr, 0, need(f, inst.rs1, "jump table target"), 0, 0)
 			}
 		}
 	}
 	emitted := obj.section_size(e.o, e.text) - start
 	assert(emitted == size, "emit: layout and encoding disagree on the function size")
+
+	// jump tables: absolute block addresses, relocated against the function
+	for jt in f.jump_tables {
+		if f.sym == NO_SYM {
+			emit_fatal(f, "jump table in a function without a symbol")
+		}
+		sec := jump_table_section(e)
+		obj.align_section(e.o, sec, 8)
+		ts := &e.o.symbols[jt.sym]
+		ts.section = sec
+		ts.value = obj.section_size(e.o, sec)
+		ts.size = 8 * u64(len(jt.targets))
+		for t in jt.targets {
+			at := obj.append_u64(e.o, sec, 0)
+			obj.add_reloc(e.o, sec, at, .R_64, f.sym, i64(block_off[t]))
+		}
+	}
 
 	if f.sym != NO_SYM {
 		s := &e.o.symbols[f.sym]
@@ -535,4 +558,18 @@ emit_real :: proc(e: ^Emitter, f: ^MFunction, inst: ^MInst) {
 	case .Fixed:
 		word(e, inst.op, 0, 0, 0, 0)
 	}
+}
+
+// The .rodata section for jump tables (created with the module allocator).
+@(private)
+jump_table_section :: proc(e: ^Emitter) -> obj.Section_Id {
+	if !e.has_rodata {
+		context.allocator = e.alloc
+		sec, found := obj.find_section(e.o, ".rodata")
+		if !found {
+			sec = obj.add_section(e.o, ".rodata", .Rodata, 1)
+		}
+		e.rodata, e.has_rodata = sec, true
+	}
+	return e.rodata
 }

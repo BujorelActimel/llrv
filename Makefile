@@ -104,8 +104,8 @@ roundtrip: $(B)/tools/roundtrip $(B)/llrv-debug
 bench-elf: $(B)/tools/elfbench $(B)/elf_replay_bench
 	$(B)/tools/elfbench $(ITERS)
 
-# Runs the data test first: no benchmark numbers from a build that fails it.
-bench-compile: test-data $(B)/tools/compilebench $(B)/llrv
+# Runs the program tests first: no benchmark numbers from a build that fails them.
+bench-compile: test-lua test-sqlite $(B)/tools/compilebench $(B)/llrv
 	LLRV=$(B)/llrv $(B)/tools/compilebench $(RUNS)
 
 # Runs the program tests first: no numbers from a build that fails them.

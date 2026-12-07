@@ -1,15 +1,22 @@
 package rv64
 
 // Linear-scan register allocation (Poletto and Sarkar, "Linear Scan
-// Register Allocation", TOPLAS 1999), first version:
+// Register Allocation", TOPLAS 1999, with the lifetime holes of Wimmer and
+// Franz, "Linear Scan Register Allocation on SSA Form", CGO 2010):
 //
-//   1. liveness: live-in / live-out sets of virtual registers per block
-//      (backward dataflow over the CFG of the MIR);
-//   2. one live interval per virtual register, from its first to its last
-//      live position (no holes, no splitting yet);
-//   3. linear scan over the intervals in start order; when no register is
-//      free, the interval that ends furthest away is spilled to a stack slot;
-//   4. rewrite: virtual operands become their registers; spilled ones are
+//   1. liveness: live-out sets of virtual registers per block (backward
+//      dataflow over the CFG of the MIR);
+//   2. lifetime intervals: per virtual register a sorted list of ranges,
+//      with holes where the value is dead;
+//   3. copy coalescing: the two sides of a `mv` whose ranges do not
+//      intersect become one register (hottest copies first), so most phi
+//      copies disappear, in registers and in spill slots alike;
+//   4. linear scan over the intervals in start order, with active and
+//      inactive (in a hole) sets; when no register is free for the whole
+//      interval, the register whose conflicting intervals cost least is
+//      taken if they cost less than this one, else this one is spilled.
+//      Intervals are spilled whole (no splitting yet);
+//   5. rewrite: virtual operands become their registers; spilled ones are
 //      reloaded into / stored from scratch registers around each instruction,
 //      as in the naive allocator. Moves that became `mv r, r` disappear.
 //
@@ -63,8 +70,10 @@ CALLEE_SAVED :: Reg_Set{8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 40, 41, 50
 @(private)
 Interval :: struct {
 	vreg:  Reg,
-	start: i32,
-	end:   i32,
+	start: i32, // first position of the first range
+	end:   i32, // last position of the last range
+	first: u32, // ranges[first:][:n]
+	n:     u32,
 	cross: bool, // a call lies strictly inside
 	cost:  f32,  // spill cost per position: loop-weighted uses and defs / length
 }
@@ -85,9 +94,10 @@ Regalloc_Stats :: struct {
 	intervals: int,
 	spilled:   int,
 	moves_removed: int,
+	coalesced: int,
 }
 
-regalloc_linear :: proc(f: ^MFunction, check: bool) -> Regalloc_Stats {
+regalloc_linear :: proc(f: ^MFunction, check: bool, coalesce := true) -> Regalloc_Stats {
 	stats: Regalloc_Stats
 	nv := len(f.vreg_class)
 	nb := len(f.blocks)
@@ -105,13 +115,15 @@ regalloc_linear :: proc(f: ^MFunction, check: bool) -> Regalloc_Stats {
 		for &inst in insts {
 			if has_block_target(&inst) {
 				append(&succ_list[b], inst.block)
+			} else if inst.pseudo == .Jt {
+				append(&succ_list[b], ..f.jump_tables[inst.imm].targets)
 			}
 		}
 		if len(insts) > 0 {
 			last := &insts[len(insts) - 1]
 			// no fallthrough after an unconditional jump, a return, or the
 			// ebreak of an IR `unreachable` (it traps)
-			if last.pseudo == .J || last.pseudo == .Ret || (last.pseudo == .None && (last.op == .Ebreak || (last.op == .Jal && last.rd == ZERO))) {
+			if last.pseudo == .J || last.pseudo == .Ret || last.pseudo == .Jt || (last.pseudo == .None && (last.op == .Ebreak || (last.op == .Jal && last.rd == ZERO))) {
 				falls = false
 			}
 		}
@@ -168,89 +180,204 @@ regalloc_linear :: proc(f: ^MFunction, check: bool) -> Regalloc_Stats {
 	}
 
 	// --- loop depth (for spill costs) ---
-	// A branch to an earlier block in layout is taken as a loop back edge and
-	// the blocks between target and source as its body. An approximation
-	// that fits the contiguous loops clang lays out; it only steers spilling.
-	depth := make([]i32, nb + 1, context.temp_allocator)
-	for b in 0 ..< nb {
-		for t in succ_list[b] {
-			if int(t) <= b {
-				depth[t] += 1
-				depth[b + 1] -= 1
-			}
-		}
-	}
-	for b in 1 ..< nb {
-		depth[b] += depth[b - 1]
-	}
+	// Back edges from a depth-first search (an edge to a block on the DFS
+	// stack); the natural loop of a header is the header plus every block
+	// that reaches one of its back edges' sources without passing the
+	// header. Depth of a block = number of loops containing it. Block
+	// index order is not used: isel appends split edges and switch trees
+	// after the IR blocks.
+	depth := loop_depths(succ_list[:])
 	weight := make([]f32, nv, context.temp_allocator)
 	@(static, rodata) POW10 := [5]f32{1, 10, 100, 1000, 10000}
 
 	// --- intervals ---
-	// Position of instruction i: uses at 2i, its def at 2i+1.
-	start := make([]i32, nv, context.temp_allocator)
-	end := make([]i32, nv, context.temp_allocator)
-	for v in 0 ..< nv {
-		start[v], end[v] = max(i32), -1
+	// Position of instruction i: uses at 2i, its def at 2i+1. An interval is
+	// a sorted list of disjoint ranges with holes where the value is dead
+	// (Wimmer and Franz), built backward per block from the live-out sets.
+	Raw :: struct {
+		v: u32,
+		r: Range,
 	}
-	widen :: #force_inline proc(start, end: []i32, v: int, p: i32) {
-		start[v] = min(start[v], p)
-		end[v] = max(end[v], p)
+	raw := make([dynamic]Raw, 0, nv * 2, context.temp_allocator)
+	open_end := make([]i32, nv, context.temp_allocator)
+	for &e in open_end {
+		e = -1
 	}
+	opened: [dynamic]int
+	opened.allocator = context.temp_allocator
 	calls: [dynamic]i32
 	calls.allocator = context.temp_allocator
-	for b in 0 ..< nb {
+	for b := nb - 1; b >= 0; b -= 1 {
 		blk := f.blocks[b]
 		bs := i32(2 * blk.first)
 		be := i32(2 * (blk.first + blk.n)) - 1
 		if blk.n == 0 {
 			be = bs
 		}
-		in_, out := bitset_row(&live_in, b), bitset_row(&live_out, b)
+		out := bitset_row(&live_out, b)
 		for w in 0 ..< words {
-			for x := in_[w]; x != 0; x &= x - 1 {
-				widen(start, end, w * 64 + int(ctz(x)), bs)
-			}
 			for x := out[w]; x != 0; x &= x - 1 {
-				widen(start, end, w * 64 + int(ctz(x)), be)
+				v := w * 64 + int(ctz(x))
+				open_end[v] = be
+				append(&opened, v)
 			}
 		}
 		w := POW10[min(depth[b], 4)]
-		for i in blk.first ..< blk.first + blk.n {
+		for i := int(blk.first + blk.n) - 1; i >= int(blk.first); i -= 1 {
 			inst := &f.insts[i]
 			ops := operands(inst)
-			for u in ops.uses {
-				if is_virtual(u) {
-					widen(start, end, vidx(u), i32(2 * i))
-					weight[vidx(u)] += w
+			if is_virtual(ops.def) {
+				d := vidx(ops.def)
+				weight[d] += w
+				if open_end[d] >= 0 {
+					append(&raw, Raw{u32(d), {i32(2 * i + 1), open_end[d]}})
+					open_end[d] = -1
+				} else {
+					append(&raw, Raw{u32(d), {i32(2 * i + 1), i32(2 * i + 1)}}) // dead def
 				}
 			}
-			if is_virtual(ops.def) {
-				widen(start, end, vidx(ops.def), i32(2 * i + 1))
-				weight[vidx(ops.def)] += w
+			for u in ops.uses {
+				if is_virtual(u) {
+					x := vidx(u)
+					weight[x] += w
+					if open_end[x] < 0 {
+						open_end[x] = i32(2 * i)
+						append(&opened, x)
+					}
+				}
 			}
 			if is_call(inst) {
 				append(&calls, i32(2 * i))
 			}
 		}
+		for v in opened {
+			if open_end[v] >= 0 {
+				append(&raw, Raw{u32(v), {bs, open_end[v]}})
+				open_end[v] = -1
+			}
+		}
+		clear(&opened)
 	}
-	intervals := make([dynamic]Interval, 0, nv, context.temp_allocator)
+	slice.reverse(calls[:])
+	// group by register; ranges arrive in decreasing position order when
+	// block order matches instruction order (else sorted below)
+	first_of := make([]u32, nv + 1, context.temp_allocator)
+	for r in raw {
+		first_of[r.v + 1] += 1
+	}
 	for v in 0 ..< nv {
-		if end[v] < 0 {
+		first_of[v + 1] += first_of[v]
+	}
+	ranges := make([]Range, len(raw), context.temp_allocator)
+	fill := make([]u32, nv, context.temp_allocator)
+	for r in raw {
+		ranges[first_of[r.v + 1] - 1 - fill[r.v]] = r.r // reversed: increasing
+		fill[r.v] += 1
+	}
+	// per-register range lists, merging ranges that touch (consecutive blocks)
+	vr := make([][]Range, nv, context.temp_allocator)
+	for v in 0 ..< nv {
+		lo, hi := first_of[v], first_of[v + 1]
+		if lo == hi {
 			continue
 		}
-		iv := Interval{vreg = VREG_BASE + Reg(v), start = start[v], end = end[v]}
-		iv.cost = weight[v] / f32(end[v] - start[v] + 1)
-		// first call position after start
-		k, _ := slice.binary_search_by(calls[:], iv.start, proc(a, b: i32) -> slice.Ordering {
-			return slice.cmp(a, b)
-		})
-		for k < len(calls) && calls[k] <= iv.start {
-			k += 1
+		rs := ranges[lo:hi]
+		if !slice.is_sorted_by(rs, range_less) {
+			slice.sort_by(rs, range_less) // blocks added late by isel (switch trees)
 		}
-		iv.cross = k < len(calls) && calls[k] < iv.end
+		n := lo
+		for k in lo + 1 ..< hi {
+			if ranges[k][0] <= ranges[n][1] + 1 {
+				ranges[n][1] = max(ranges[n][1], ranges[k][1])
+			} else {
+				n += 1
+				ranges[n] = ranges[k]
+			}
+		}
+		vr[v] = ranges[lo:n + 1]
+	}
+
+	// --- copy coalescing ---
+	// A `mv d, s` between virtual registers of one class whose live ranges
+	// do not intersect: d and s become one register (union-find, hottest
+	// copies first) and the move disappears. Removes the phi copies between
+	// a loop header and the blocks that feed it, also when spilled.
+	rep := make([]Reg, nv, context.temp_allocator)
+	for v in 0 ..< nv {
+		rep[v] = VREG_BASE + Reg(v)
+	}
+	find :: proc(rep: []Reg, r: Reg) -> Reg {
+		x := r
+		for rep[x - VREG_BASE] != x {
+			x = rep[x - VREG_BASE]
+		}
+		for y := r; rep[y - VREG_BASE] != x; { // path compression
+			n := rep[y - VREG_BASE]
+			rep[y - VREG_BASE] = x
+			y = n
+		}
+		return x
+	}
+	if coalesce {
+		Copy :: struct {
+			d, s: Reg,
+			w:    f32,
+		}
+		copies: [dynamic]Copy
+		copies.allocator = context.temp_allocator
+		for b in 0 ..< nb {
+			for &inst in block_insts(f, u32(b)) {
+				if inst.pseudo == .Mv && is_virtual(inst.rd) && is_virtual(inst.rs1) && inst.rd != inst.rs1 &&
+				   f.vreg_class[vidx(inst.rd)] == f.vreg_class[vidx(inst.rs1)] {
+					append(&copies, Copy{inst.rd, inst.rs1, POW10[min(depth[b], 4)]})
+				}
+			}
+		}
+		slice.stable_sort_by(copies[:], proc(a, b: Copy) -> bool { return a.w > b.w })
+		for c in copies {
+			x, y := vidx(find(rep, c.d)), vidx(find(rep, c.s))
+			if x == y || len(vr[x]) == 0 || len(vr[y]) == 0 || intersect_lists(vr[x], vr[y]) {
+				continue
+			}
+			vr[x] = merge_lists(vr[x], vr[y])
+			vr[y] = nil
+			weight[x] += weight[y]
+			rep[y] = VREG_BASE + Reg(x)
+			stats.coalesced += 1
+		}
+		if stats.coalesced > 0 {
+			for &inst in f.insts {
+				if is_virtual(inst.rd) { inst.rd = find(rep, inst.rd) }
+				if .Frame not_in inst.flags && is_virtual(inst.rs1) { inst.rs1 = find(rep, inst.rs1) }
+				if is_virtual(inst.rs2) { inst.rs2 = find(rep, inst.rs2) }
+			}
+		}
+	}
+
+	all := make([dynamic]Range, 0, len(raw), context.temp_allocator)
+	intervals := make([dynamic]Interval, 0, nv, context.temp_allocator)
+	for v in 0 ..< nv {
+		if len(vr[v]) == 0 {
+			continue
+		}
+		iv := Interval{vreg = VREG_BASE + Reg(v), first = u32(len(all)), n = u32(len(vr[v]))}
+		append(&all, ..vr[v])
+		rs := vr[v]
+		iv.start, iv.end = rs[0][0], rs[len(rs) - 1][1]
+		length: i32
+		for r in rs {
+			length += r[1] - r[0] + 1
+			// the value must survive a call at c if s <= c < e (a range can
+			// start at a call that begins its block)
+			k, _ := slice.binary_search(calls[:], r[0])
+			if k < len(calls) && calls[k] < r[1] {
+				iv.cross = true
+			}
+		}
+		iv.cost = weight[v] / f32(length)
 		append(&intervals, iv)
 	}
+	ranges = all[:]
 	slice.sort_by(intervals[:], proc(a, b: Interval) -> bool { return a.start < b.start })
 	stats.intervals = len(intervals)
 
@@ -343,57 +470,119 @@ regalloc_linear :: proc(f: ^MFunction, check: bool) -> Regalloc_Stats {
 		}
 	}
 
-	// --- linear scan ---
+	// --- linear scan (with lifetime holes) ---
+	// active: intervals covering the current position; inactive: started,
+	// not ended, in a hole at the current position. Intervals are still
+	// spilled whole (no splitting).
 	assign := make([]Reg, nv, context.temp_allocator)
 	for &a in assign {
 		a = NO_REG
 	}
-	free: Reg_Set
-	for r in ALLOC_INT_CALLER { free += {int(r)} }
-	for r in ALLOC_INT_CALLEE { free += {int(r)} }
-	for r in ALLOC_FP_CALLER { free += {int(r)} }
-	for r in ALLOC_FP_CALLEE { free += {int(r)} }
-	free += arg_regs
-	active: [dynamic]Interval // sorted by end
+	allocatable: Reg_Set
+	for r in ALLOC_INT_CALLER { allocatable += {int(r)} }
+	for r in ALLOC_INT_CALLEE { allocatable += {int(r)} }
+	for r in ALLOC_FP_CALLER { allocatable += {int(r)} }
+	for r in ALLOC_FP_CALLEE { allocatable += {int(r)} }
+	allocatable += arg_regs
+	active, inactive, next: [dynamic]u32 // indices into intervals
 	active.allocator = context.temp_allocator
+	inactive.allocator = context.temp_allocator
+	next.allocator = context.temp_allocator
 	spilled: [dynamic]Interval
 	spilled.allocator = context.temp_allocator
+	cursor := make([]u32, len(intervals), context.temp_allocator) // first range with end >= position
 
-	for it in intervals {
-		// expire intervals that ended before this one starts
-		n := 0
-		for a in active {
-			if a.end < it.start {
-				free += {int(assign[vidx(a.vreg)])}
-			} else {
-				active[n] = a
-				n += 1
+	// Does interval k cover position p? Advances its cursor (p only grows).
+	covers :: proc(iv: ^Interval, cur: ^u32, ranges: []Range, p: i32) -> bool {
+		rs := ranges[iv.first:][:iv.n]
+		for cur^ < iv.n && rs[cur^][1] < p {
+			cur^ += 1
+		}
+		return cur^ < iv.n && rs[cur^][0] <= p
+	}
+	intersects :: intersect_lists
+	// May `it` ever take r? Right class, callee-saved if it crosses a call,
+	// and no overlap with r's fixed lifetimes.
+	usable :: proc(r: Reg, it: ^Interval, rs: []Range, allocatable: Reg_Set, fixed: ^[64][dynamic]Range, fp: bool) -> bool {
+		if r == NO_REG || int(r) not_in allocatable || (r >= 32) != fp {
+			return false
+		}
+		if it.cross && int(r) not_in CALLEE_SAVED {
+			return false
+		}
+		if len(fixed[r]) > 0 {
+			for x in rs {
+				if overlaps(fixed[r][:], x[0], x[1]) {
+					return false
+				}
 			}
 		}
-		resize(&active, n)
+		return true
+	}
+
+	for ci in 0 ..< u32(len(intervals)) {
+		it := &intervals[ci]
+		p := it.start
+		rs := ranges[it.first:][:it.n]
+		// active -> ended / inactive; inactive -> ended / active
+		clear(&next)
+		k := 0
+		for a in active {
+			iv := &intervals[a]
+			if iv.end < p {
+				continue
+			}
+			if covers(iv, &cursor[a], ranges, p) {
+				active[k] = a
+				k += 1
+			} else {
+				append(&next, a)
+			}
+		}
+		resize(&active, k)
+		k = 0
+		for a in inactive {
+			iv := &intervals[a]
+			if iv.end < p {
+				continue
+			}
+			if covers(iv, &cursor[a], ranges, p) {
+				append(&active, a)
+			} else {
+				inactive[k] = a
+				k += 1
+			}
+		}
+		resize(&inactive, k)
+		append(&inactive, ..next[:])
 
 		fp := f.vreg_class[vidx(it.vreg)] == .Fp
+		// registers held, somewhere in `it`'s lifetime, by another interval
+		blocked: Reg_Set
+		for a in active {
+			blocked += {int(assign[vidx(intervals[a].vreg)])}
+		}
+		for a in inactive {
+			r := assign[vidx(intervals[a].vreg)]
+			if int(r) in blocked || (r >= 32) != fp {
+				continue
+			}
+			iv := &intervals[a]
+			if intersects(ranges[iv.first + cursor[a]:iv.first + iv.n], rs) {
+				blocked += {int(r)}
+			}
+		}
+
 		caller := ALLOC_FP_CALLER[:] if fp else ALLOC_INT_CALLER[:]
 		args := ALLOC_FP_ARG[:] if fp else ALLOC_INT_ARG[:]
 		callee := ALLOC_FP_CALLEE[:] if fp else ALLOC_INT_CALLEE[:]
-		// May `it` take r? Free now, right class, callee-saved if it crosses
-		// a call, and no overlap with r's fixed lifetimes.
-		usable :: proc(r: Reg, it: Interval, free: Reg_Set, fixed: ^[64][dynamic]Range, fp: bool) -> bool {
-			if r == NO_REG || int(r) not_in free || (r >= 32) != fp {
-				return false
-			}
-			if it.cross && int(r) not_in CALLEE_SAVED {
-				return false
-			}
-			return !overlaps(fixed[r][:], it.start, it.end)
-		}
 		reg := NO_REG
 		hints := [2]Reg{hint_phys[vidx(it.vreg)], NO_REG}
 		if c := hint_copy[vidx(it.vreg)]; c != NO_REG {
 			hints[1] = assign[vidx(c)]
 		}
 		for h in hints {
-			if usable(h, it, free, &fixed, fp) {
+			if h != NO_REG && int(h) not_in blocked && usable(h, it, rs, allocatable, &fixed, fp) {
 				reg = h
 				break
 			}
@@ -403,51 +592,61 @@ regalloc_linear :: proc(f: ^MFunction, check: bool) -> Regalloc_Stats {
 				break
 			}
 			for r in list {
-				if usable(r, it, free, &fixed, fp) {
+				if int(r) not_in blocked && usable(r, it, rs, allocatable, &fixed, fp) {
 					reg = r
 					break
 				}
 			}
 		}
 		if reg == NO_REG {
-			// spill the cheapest: an active interval of the same class whose
-			// register this one may use, or this one
-			victim := -1
-			for a, k in active {
-				if f.vreg_class[vidx(a.vreg)] != f.vreg_class[vidx(it.vreg)] {
-					continue
+			// Spill: the register whose conflicting intervals cost least in
+			// total, if that is less than this interval's cost; else this one.
+			cost: [64]f32
+			for a in active {
+				cost[assign[vidx(intervals[a].vreg)]] += intervals[a].cost
+			}
+			for a in inactive {
+				iv := &intervals[a]
+				r := assign[vidx(iv.vreg)]
+				if (r >= 32) == fp && intersects(ranges[iv.first + cursor[a]:iv.first + iv.n], rs) {
+					cost[r] += iv.cost
 				}
-				ar := assign[vidx(a.vreg)]
-				if it.cross && int(ar) not_in CALLEE_SAVED {
-					continue
-				}
-				if overlaps(fixed[ar][:], it.start, it.end) {
-					continue
-				}
-				if victim < 0 || a.cost < active[victim].cost {
-					victim = k
+			}
+			best := NO_REG
+			for list in ([3][]Reg{caller, args, callee}) {
+				for r in list {
+					if usable(r, it, rs, allocatable, &fixed, fp) && (best == NO_REG || cost[r] < cost[best]) {
+						best = r
+					}
 				}
 			}
 			stats.spilled += 1
-			if victim >= 0 && active[victim].cost < it.cost {
-				reg = assign[vidx(active[victim].vreg)]
-				assign[vidx(active[victim].vreg)] = NO_REG
-				append(&spilled, active[victim])
-				ordered_remove(&active, victim)
-			} else {
-				append(&spilled, it)
+			if best == NO_REG || cost[best] >= it.cost {
+				append(&spilled, it^)
 				continue // this interval lives in its stack slot
 			}
-		} else {
-			free -= {int(reg)}
+			reg = best
+			evict :: proc(list: ^[dynamic]u32, intervals: []Interval, assign: []Reg, spilled: ^[dynamic]Interval,
+				reg: Reg, rs: []Range, ranges: []Range, cursor: []u32, check_overlap: bool) {
+				k := 0
+				for a in list {
+					iv := &intervals[a]
+					v := iv.vreg - VREG_BASE
+					if assign[v] == reg && (!check_overlap || intersects(ranges[iv.first + cursor[a]:iv.first + iv.n], rs)) {
+						assign[v] = NO_REG
+						append(spilled, iv^)
+					} else {
+						list[k] = a
+						k += 1
+					}
+				}
+				resize(list, k)
+			}
+			evict(&active, intervals[:], assign, &spilled, reg, rs, ranges, cursor, false)
+			evict(&inactive, intervals[:], assign, &spilled, reg, rs, ranges, cursor, true)
 		}
 		assign[vidx(it.vreg)] = reg
-		// insert keeping `active` sorted by end
-		pos := len(active)
-		for pos > 0 && active[pos - 1].end > it.end {
-			pos -= 1
-		}
-		inject_at(&active, pos, it)
+		append(&active, ci)
 	}
 
 	if check {
@@ -531,6 +730,10 @@ regalloc_linear :: proc(f: ^MFunction, check: bool) -> Regalloc_Stats {
 		}
 		for inst in block_insts(f, u32(b)) {
 			n := inst
+			if n.pseudo == .Mv && is_virtual(n.rd) && n.rd == n.rs1 {
+				stats.moves_removed += 1 // coalesced copy
+				continue
+			}
 			if n.pseudo == .Ret {
 				for r in used_callee {
 					save_restore(&out, r, save_slot[r], false)
@@ -715,4 +918,133 @@ overlaps :: proc(ranges: []Range, s, e: i32) -> bool {
 		}
 	}
 	return lo < len(ranges) && ranges[lo][0] <= e
+}
+
+// Do two sorted, disjoint range lists intersect?
+@(private)
+intersect_lists :: proc(a, b: []Range) -> bool {
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		if a[i][1] < b[j][0] {
+			i += 1
+		} else if b[j][1] < a[i][0] {
+			j += 1
+		} else {
+			return true
+		}
+	}
+	return false
+}
+
+// The union of two non-intersecting sorted range lists, merging ranges that
+// touch.
+@(private)
+merge_lists :: proc(a, b: []Range) -> []Range {
+	out := make([dynamic]Range, 0, len(a) + len(b), context.temp_allocator)
+	i, j := 0, 0
+	for i < len(a) || j < len(b) {
+		r: Range
+		if j >= len(b) || (i < len(a) && a[i][0] < b[j][0]) {
+			r = a[i]
+			i += 1
+		} else {
+			r = b[j]
+			j += 1
+		}
+		if n := len(out); n > 0 && r[0] <= out[n - 1][1] + 1 {
+			out[n - 1][1] = max(out[n - 1][1], r[1])
+		} else {
+			append(&out, r)
+		}
+	}
+	return out[:]
+}
+
+@(private)
+range_less :: proc(a, b: Range) -> bool {
+	return a[0] < b[0]
+}
+
+@(private)
+loop_depths :: proc(succs: [][dynamic]u32) -> []i32 {
+	nb := len(succs)
+	depth := make([]i32, nb, context.temp_allocator)
+	if nb == 0 {
+		return depth
+	}
+	preds := make([][dynamic]u32, nb, context.temp_allocator)
+	for b in 0 ..< nb {
+		for t in succs[b] {
+			if preds[t] == nil {
+				preds[t] = make([dynamic]u32, context.temp_allocator)
+			}
+			append(&preds[t], u32(b))
+		}
+	}
+	// iterative DFS: state 0 unvisited, 1 on stack, 2 done
+	state := make([]u8, nb, context.temp_allocator)
+	Frame :: struct {
+		b: u32,
+		k: u32, // next successor to visit
+	}
+	stack: [dynamic]Frame
+	stack.allocator = context.temp_allocator
+	Back :: struct {
+		src, header: u32,
+	}
+	backs: [dynamic]Back
+	backs.allocator = context.temp_allocator
+	append(&stack, Frame{0, 0})
+	state[0] = 1
+	for len(stack) > 0 {
+		top := &stack[len(stack) - 1]
+		if int(top.k) < len(succs[top.b]) {
+			t := succs[top.b][top.k]
+			top.k += 1
+			switch state[t] {
+			case 0:
+				state[t] = 1
+				append(&stack, Frame{t, 0})
+			case 1:
+				append(&backs, Back{top.b, t})
+			}
+		} else {
+			state[top.b] = 2
+			pop(&stack)
+		}
+	}
+	if len(backs) == 0 {
+		return depth
+	}
+	// one natural loop per header: union of the bodies of its back edges
+	slice.sort_by(backs[:], proc(a, b: Back) -> bool { return a.header < b.header })
+	mark := make([]u32, nb, context.temp_allocator) // stamp = loop number + 1
+	work: [dynamic]u32
+	work.allocator = context.temp_allocator
+	stamp: u32
+	for i := 0; i < len(backs); {
+		h := backs[i].header
+		stamp += 1
+		mark[h] = stamp
+		depth[h] += 1
+		for ; i < len(backs) && backs[i].header == h; i += 1 {
+			src := backs[i].src
+			if mark[src] != stamp {
+				mark[src] = stamp
+				depth[src] += 1
+				append(&work, src)
+			}
+		}
+		for len(work) > 0 {
+			x := pop(&work)
+			for p in preds[x] {
+				if mark[p] != stamp && state[p] == 2 { // reachable blocks only
+					mark[p] = stamp
+					depth[p] += 1
+					append(&work, p)
+				}
+			}
+		}
+	}
+	return depth
 }

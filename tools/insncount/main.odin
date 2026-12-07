@@ -14,6 +14,10 @@ package main
 // branch prediction. A load counts like an add, so code that keeps every
 // value in memory looks better here than it will on the board.
 //
+// With LLVM_PREPASS set, a fourth build compiles the same prepass output
+// that llrv gets with LLVM's backend only (clang -O1 without its IR passes):
+// the difference to llrv is then the backend gap alone.
+//
 // Usage: insncount [benchmark...]   (default: all; run through `make bench-insns`)
 // Env:   LLRV (default build/llrv), LLRV_FLAGS, LLVM_PREPASS, CLANG
 
@@ -29,9 +33,10 @@ Variant :: enum {
 	Llrv,
 	Clang_O0,
 	Clang_O1,
+	Llvm_Backend, // only with LLVM_PREPASS
 }
 
-VARIANT_NAMES := [Variant]string{.Llrv = "llrv", .Clang_O0 = "clang -O0", .Clang_O1 = "clang -O1"}
+VARIANT_NAMES := [Variant]string{.Llrv = "llrv", .Clang_O0 = "clang -O0", .Clang_O1 = "clang -O1", .Llvm_Backend = "LLVM backend"}
 
 Bench :: struct {
 	name: string,
@@ -47,8 +52,14 @@ main :: proc() {
 	}
 	out := common.repo("build", "insncount")
 	exes: [Variant][2]string
+	prepass := common.env("LLVM_PREPASS", "") != ""
+	variants: [dynamic]Variant
+	append(&variants, Variant.Llrv, Variant.Clang_O0, Variant.Clang_O1)
+	if prepass {
+		append(&variants, Variant.Llvm_Backend) // after .Llrv, which writes the prepass files
+	}
 
-	for v in Variant {
+	for v in variants {
 		dir := common.path(out, fmt.aprintf("%v", v))
 		common.mkdir(dir)
 		compile :: proc(v: Variant, llrv, ll, o: string) {
@@ -62,7 +73,12 @@ main :: proc() {
 			cmd: [dynamic]string
 			append(&cmd, common.clang())
 			append(&cmd, ..common.CORPUS_FLAGS)
-			append(&cmd, "-O0" if v == .Clang_O0 else "-O1", "-c", ll, "-o", o)
+			if v == .Llvm_Backend {
+				pre := common.repo("build", "prepass", common.cat(common.stem_of(ll), ".ll"))
+				append(&cmd, "-O1", "-Xclang", "-disable-llvm-passes", "-c", pre, "-o", o)
+			} else {
+				append(&cmd, "-O0" if v == .Clang_O0 else "-O1", "-c", ll, "-o", o)
+			}
 			common.must(..cmd[:])
 		}
 		lua_objs: [dynamic]string
@@ -93,8 +109,12 @@ main :: proc() {
 
 	only := os.args[1:]
 	fmt.println("dynamic instruction counts under qemu: a PROXY, not a performance measurement")
-	fmt.printfln("%-16s %15s %15s %15s %10s %10s", "benchmark", "clang -O1", "clang -O0", "llrv", "-O0 vs O1", "llrv vs O1")
-	log_o0, log_llrv: f64
+	fmt.printf("%-16s %15s %15s %15s %10s %10s", "benchmark", "clang -O1", "clang -O0", "llrv", "-O0 vs O1", "llrv vs O1")
+	if prepass {
+		fmt.printf(" %15s %10s %10s", "LLVM backend", "be vs O1", "llrv vs be")
+	}
+	fmt.println()
+	log_o0, log_llrv, log_be, log_lb: f64
 	n := 0
 	fail := false
 	for b in benches {
@@ -103,11 +123,11 @@ main :: proc() {
 		}
 		counts: [Variant]i64
 		outs: [Variant]common.Result
-		for v in Variant {
+		for v in variants {
 			outs[v], counts[v] = common.qemu_count(exes[v][b.exe], b.args)
 		}
 		same := true
-		for v in Variant {
+		for v in variants {
 			if strip_times(outs[v].stdout) != strip_times(outs[.Clang_O1].stdout) || outs[v].code != outs[.Clang_O1].code || counts[v] <= 0 {
 				same = false
 			}
@@ -119,15 +139,30 @@ main :: proc() {
 		}
 		r0 := f64(counts[.Clang_O1]) / f64(counts[.Clang_O0])
 		rl := f64(counts[.Clang_O1]) / f64(counts[.Llrv])
-		fmt.printfln("%-16s %15s %15s %15s %10s %10s", b.name, group(counts[.Clang_O1]), group(counts[.Clang_O0]), group(counts[.Llrv]), pct(r0), pct(rl))
+		fmt.printf("%-16s %15s %15s %15s %10s %10s", b.name, group(counts[.Clang_O1]), group(counts[.Clang_O0]), group(counts[.Llrv]), pct(r0), pct(rl))
 		log_o0 += math.ln(r0)
 		log_llrv += math.ln(rl)
+		if prepass {
+			rb := f64(counts[.Clang_O1]) / f64(counts[.Llvm_Backend])
+			rlb := f64(counts[.Llvm_Backend]) / f64(counts[.Llrv])
+			fmt.printf(" %15s %10s %10s", group(counts[.Llvm_Backend]), pct(rb), pct(rlb))
+			log_be += math.ln(rb)
+			log_lb += math.ln(rlb)
+		}
+		fmt.println()
 		n += 1
 	}
 	if n > 0 {
-		fmt.printfln("%-16s %15s %15s %15s %10s %10s", "geomean", "", "", "", pct(math.exp(log_o0 / f64(n))), pct(math.exp(log_llrv / f64(n))))
+		fmt.printf("%-16s %15s %15s %15s %10s %10s", "geomean", "", "", "", pct(math.exp(log_o0 / f64(n))), pct(math.exp(log_llrv / f64(n))))
+		if prepass {
+			fmt.printf(" %15s %10s %10s", "", pct(math.exp(log_be / f64(n))), pct(math.exp(log_lb / f64(n))))
+		}
+		fmt.println()
 	}
 	fmt.println("(\"vs O1\" = insns(clang -O1) / insns(x): 100% means as few instructions as -O1)")
+	if prepass {
+		fmt.println("(\"LLVM backend\" = the same prepass input through clang -O1 without IR passes; \"llrv vs be\" = insns(LLVM backend) / insns(llrv))")
+	}
 	os.exit(1 if fail else 0)
 }
 

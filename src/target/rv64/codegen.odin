@@ -76,7 +76,7 @@ compile_module :: proc(m: ^ir.Module, opts: Codegen_Options = {}) -> Codegen_Res
 	o.sections = make([dynamic]obj.Section, context.allocator)
 	o.symbols = make([dynamic]obj.Symbol, context.allocator)
 	cg := Codegen{m = m, o = o, alloc = context.allocator}
-	cg.e = Emitter{o = o, text = obj.add_section(o, ".text", .Text, 4)}
+	cg.e = Emitter{o = o, text = obj.add_section(o, ".text", .Text, 4), alloc = context.allocator}
 	cg.e.fixups = make([dynamic]Fixup, cg.alloc)
 	cg.libcalls = make(map[string]obj.Symbol_Id, cg.alloc)
 	t := time.tick_now()

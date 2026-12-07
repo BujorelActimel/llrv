@@ -125,6 +125,14 @@ Pseudo :: enum u8 {
 	Mv,       // rd = rs1, same class
 	J,        // jump to `block`
 	Ret,      // return; imm = the Reg_Set of live return registers
+	Jt,       // jump to the address in rs1, one of the blocks of MFunction.jump_tables[imm]
+}
+
+// A switch lowered to a table of block addresses in .rodata (one R_RISCV_64
+// each); emit writes it once block offsets are known.
+Jump_Table :: struct {
+	sym:     obj.Symbol_Id, // local symbol on the table
+	targets: []u32,         // block per entry
 }
 
 // The register contract of one call site. Isel fills it in, because only
@@ -197,6 +205,7 @@ MFunction :: struct {
 	vreg_class: [dynamic]Reg_Class,
 	frame:      [dynamic]Frame_Object,
 	calls:      [dynamic]Call_Info,
+	jump_tables: [dynamic]Jump_Table,
 	cur_block:  u32,
 	frame_size: i64, // set by lower_frame
 	// Variadic functions: bytes at the top of the frame where a<n>-a7 are
@@ -406,7 +415,7 @@ operands :: proc(inst: ^MInst) -> Operands {
 	case .Mv:
 		ops.def = inst.rd
 		ops.uses[0] = inst.rs1
-	case .Call_Ind:
+	case .Call_Ind, .Jt:
 		ops.uses[0] = inst.rs1
 	case .Call, .J, .Ret:
 	case .None:

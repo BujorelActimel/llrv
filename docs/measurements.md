@@ -156,3 +156,21 @@ Every entry: date, machine, build, input, command, result.
 - Unoptimized input, per benchmark: bintree 44.5%, fib 26.3%, mandel 28.4%, sieve 25.1%, strings 60.0%, speedtest1 43.1%. Still below clang -O0 (56.2%).
 - SSA input barely moves: the Lua benchmarks are dominated by the allocator problem in `luaV_execute` (previous entry), not by isel.
 - sqlite3 `.text`: 1.8 MB -> 1.1 MB (clang -O1: 1.0 MB). Compile of `sqlite3.ll` (release, M1 Pro, 3 runs): total 141-156 ms; isel 13 -> 22 ms (use analysis, per-block constant cache), regalloc 72 -> 51 ms (fewer virtual registers).
+
+## 2026-12-07: allocator round 3, switch lowering
+
+- Same method. "LLVM backend" is a new `insncount` column (with `LLVM_PREPASS` set): the same prepass output llrv compiles, through `clang -O1 -Xclang -disable-llvm-passes`, i.e. LLVM's code generator without its IR pipeline. All tests pass on both inputs after each step, with the allocation checker on.
+
+| step | unopt geomean | SSA geomean | SSA lua fib | SSA speedtest1 | SSA, share of LLVM backend |
+|---|---|---|---|---|---|
+| isel patterns (morning) | 35.9% | 18.6% | 9.3% | 39.7% | |
+| + lifetime intervals with holes (active/inactive sets) | 36.1% | 30.9% | 17.9% | 48.8% | |
+| + copy coalescing (disjoint ranges, hottest first) | 36.2% | 44.0% | 32.7% | 51.8% | 47.2% |
+| + jump tables (>= 4 cases, density >= 10%) and binary-search switches | 52.5% | 71.5% | 68.3% | 70.7% | 76.7% |
+| + loop depths from DFS back edges instead of layout order | 52.5% | 71.5% | 68.3% | 71.2% | 76.7% |
+
+- LLVM backend alone on mem2reg input: 93.2% geomean of full clang -O1 (bintree 89.2%, fib 94.6%, mandel 102.0%, sieve 94.3%, strings 91.2%, speedtest1 88.7%). The middle-end is worth about 7 points in this proxy; the rest of llrv's gap is backend.
+- Holes: in `luaV_execute` (SSA input) the dispatch loop's 417 phis (227 of them `double`) are each passed through every opcode handler; header and merge phi take turns being live, which only holes can express. Coalescing then removes the copies: the function went from 9,671 to 5,666 lines of assembly and from 2,014 to 234 stack accesses.
+- Switches were a linear `li`+`beq` chain: Lua's 83-way opcode dispatch cost about 40 compares per bytecode. Jump table form as LLVM's: 8-byte absolute block addresses in `.rodata` (`R_RISCV_64` against the function symbol), `auipc`+`addi`, `ld`, `jr`.
+- Compile time, `sqlite3.ll` (release, M1 Pro, 4 runs): total 156-185 ms unoptimized, 140-147 ms SSA input; regalloc about 64 ms on both. sqlite3 `.text` on SSA input: 928 KB (clang -O1: 1.0 MB, which also inlines).
+- The DFS loop depths give no measurable gain; kept because the layout-order estimate counted every split edge and switch-tree block (placed after the IR blocks) as a loop.

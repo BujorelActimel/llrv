@@ -266,6 +266,11 @@ write_inst :: proc(sb: ^strings.Builder, f: ^MFunction, inst: ^MInst, o: ^obj.Ob
 		strings.write_string(sb, "j\t")
 		write_block_label(sb, f, inst.block)
 		return
+	case .Jt:
+		strings.write_string(sb, "jr\t")
+		write_reg(sb, f, inst.rs1)
+		fmt.sbprintf(sb, "\t# jump table %d", inst.imm)
+		return
 	case .Ret:
 		strings.write_string(sb, "ret")
 		if live := implicit_uses(f, inst); live != {} {
