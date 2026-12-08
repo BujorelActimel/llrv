@@ -107,30 +107,7 @@ regalloc_linear :: proc(f: ^MFunction, check: bool, coalesce := true) -> Regallo
 	}
 
 	// --- CFG ---
-	succ_list := make([dynamic][dynamic]u32, nb, context.temp_allocator)
-	for b in 0 ..< nb {
-		succ_list[b] = make([dynamic]u32, context.temp_allocator)
-		insts := block_insts(f, u32(b))
-		falls := true
-		for &inst in insts {
-			if has_block_target(&inst) {
-				append(&succ_list[b], inst.block)
-			} else if inst.pseudo == .Jt {
-				append(&succ_list[b], ..f.jump_tables[inst.imm].targets)
-			}
-		}
-		if len(insts) > 0 {
-			last := &insts[len(insts) - 1]
-			// no fallthrough after an unconditional jump, a return, or the
-			// ebreak of an IR `unreachable` (it traps)
-			if last.pseudo == .J || last.pseudo == .Ret || last.pseudo == .Jt || (last.pseudo == .None && (last.op == .Ebreak || (last.op == .Jal && last.rd == ZERO))) {
-				falls = false
-			}
-		}
-		if falls && b + 1 < nb {
-			append(&succ_list[b], u32(b + 1))
-		}
-	}
+	succ_list := mir_successors(f)
 
 	// --- liveness ---
 	words := (nv + 63) / 64
@@ -186,7 +163,7 @@ regalloc_linear :: proc(f: ^MFunction, check: bool, coalesce := true) -> Regallo
 	// header. Depth of a block = number of loops containing it. Block
 	// index order is not used: isel appends split edges and switch trees
 	// after the IR blocks.
-	depth := loop_depths(succ_list[:])
+	depth := loop_depths(succ_list)
 	weight := make([]f32, nv, context.temp_allocator)
 	@(static, rodata) POW10 := [5]f32{1, 10, 100, 1000, 10000}
 
@@ -369,6 +346,33 @@ regalloc_linear :: proc(f: ^MFunction, check: bool, coalesce := true) -> Regallo
 		}
 	}
 
+	// --- rematerialization ---
+	// A register defined once, by a short li (at most 2 instructions), is
+	// never stored when spilled: each use gets the li again. Spilling it is
+	// cheap, so its spill cost is halved.
+	remat := make([]bool, nv, context.temp_allocator)
+	remat_val := make([]i64, nv, context.temp_allocator)
+	{
+		ndef := make([]u32, nv, context.temp_allocator)
+		for &inst in f.insts {
+			if d := operands(&inst).def; is_virtual(d) {
+				ndef[vidx(d)] += 1
+				if inst.pseudo == .Li && li_sequence(inst.imm).n <= 2 {
+					remat[vidx(d)], remat_val[vidx(d)] = true, inst.imm
+				}
+			}
+		}
+		for v in 0 ..< nv {
+			remat[v] &&= ndef[v] == 1
+		}
+	}
+	cheap := make([]bool, nv, context.temp_allocator)
+	for h in f.hoisted {
+		if v := vidx(find(rep, h)); remat[v] {
+			cheap[v] = true
+		}
+	}
+
 	all := make([dynamic]Range, 0, len(raw), context.temp_allocator)
 	intervals := make([dynamic]Interval, 0, nv, context.temp_allocator)
 	for v in 0 ..< nv {
@@ -390,6 +394,9 @@ regalloc_linear :: proc(f: ^MFunction, check: bool, coalesce := true) -> Regallo
 			}
 		}
 		iv.cost = weight[v] / f32(length)
+		if remat[v] {
+			iv.cost *= 0.5
+		}
 		append(&intervals, iv)
 	}
 	ranges = all[:]
@@ -535,6 +542,7 @@ regalloc_linear :: proc(f: ^MFunction, check: bool, coalesce := true) -> Regallo
 		return true
 	}
 
+	saved: Reg_Set // callee-saved registers taken so far (the prologue saves them)
 	for ci in 0 ..< u32(len(intervals)) {
 		it := &intervals[ci]
 		p := it.start
@@ -591,13 +599,18 @@ regalloc_linear :: proc(f: ^MFunction, check: bool, coalesce := true) -> Regallo
 		caller := ALLOC_FP_CALLER[:] if fp else ALLOC_INT_CALLER[:]
 		args := ALLOC_FP_ARG[:] if fp else ALLOC_INT_ARG[:]
 		callee := ALLOC_FP_CALLEE[:] if fp else ALLOC_INT_CALLEE[:]
+		// a hoisted constant: only registers that add no callee save
+		deny: Reg_Set
+		if cheap[vidx(it.vreg)] {
+			deny = CALLEE_SAVED - saved
+		}
 		reg := NO_REG
 		hints := [2]Reg{hint_phys[vidx(it.vreg)], NO_REG}
 		if c := hint_copy[vidx(it.vreg)]; c != NO_REG {
 			hints[1] = assign[vidx(c)]
 		}
 		for h in hints {
-			if h != NO_REG && int(h) not_in blocked && usable(h, it, rs, allocatable, &fixed, fp) {
+			if h != NO_REG && int(h) not_in blocked && usable(h, it, rs, allocatable - deny, &fixed, fp) {
 				reg = h
 				break
 			}
@@ -607,7 +620,7 @@ regalloc_linear :: proc(f: ^MFunction, check: bool, coalesce := true) -> Regallo
 				break
 			}
 			for r in list {
-				if int(r) not_in blocked && usable(r, it, rs, allocatable, &fixed, fp) {
+				if int(r) not_in blocked && usable(r, it, rs, allocatable - deny, &fixed, fp) {
 					reg = r
 					break
 				}
@@ -630,7 +643,7 @@ regalloc_linear :: proc(f: ^MFunction, check: bool, coalesce := true) -> Regallo
 			best := NO_REG
 			for list in ([3][]Reg{caller, args, callee}) {
 				for r in list {
-					if usable(r, it, rs, allocatable, &fixed, fp) && (best == NO_REG || cost[r] < cost[best]) {
+					if usable(r, it, rs, allocatable - deny, &fixed, fp) && (best == NO_REG || cost[r] < cost[best]) {
 						best = r
 					}
 				}
@@ -661,11 +674,14 @@ regalloc_linear :: proc(f: ^MFunction, check: bool, coalesce := true) -> Regallo
 			evict(&inactive, intervals[:], assign, &spilled, reg, rs, ranges, cursor, true)
 		}
 		assign[vidx(it.vreg)] = reg
+		if int(reg) in CALLEE_SAVED {
+			saved += {int(reg)}
+		}
 		append(&active, ci)
 	}
 
 	if check {
-		check_allocation(f, assign, succ_list[:])
+		check_allocation(f, assign, succ_list)
 	}
 
 	// --- rewrite ---
@@ -697,6 +713,9 @@ regalloc_linear :: proc(f: ^MFunction, check: bool, coalesce := true) -> Regallo
 		free_slots: [dynamic]u32
 		free_slots.allocator = context.temp_allocator
 		for iv in spilled {
+			if remat[vidx(iv.vreg)] {
+				continue // no slot: rematerialized at each use
+			}
 			k := 0
 			for u in in_use {
 				if u.end < iv.start {
@@ -754,13 +773,23 @@ regalloc_linear :: proc(f: ^MFunction, check: bool, coalesce := true) -> Regallo
 					save_restore(&out, r, save_slot[r], false)
 				}
 			}
+			if is_virtual(n.rd) && assign[vidx(n.rd)] == NO_REG && remat[vidx(n.rd)] {
+				continue // spilled constant: rematerialized at its uses
+			}
+			reload :: proc(out: ^[dynamic]MInst, f: ^MFunction, r: Reg, s: Reg, slot: []u32, remat: []bool, remat_val: []i64) {
+				if remat[r - VREG_BASE] {
+					append(out, mk_li(s, remat_val[r - VREG_BASE]))
+					return
+				}
+				op := Op.Fld if reg_class(f, r) == .Fp else Op.Ld
+				append(out, mk_frame(mk_i(op, s, NO_REG, 0), slot_of(f, slot, r)))
+			}
 			if .Frame not_in n.flags && is_virtual(n.rs1) {
 				if a := assign[vidx(n.rs1)]; a != NO_REG {
 					n.rs1 = a
 				} else {
 					s := scratch(f, n.rs1, 0)
-					op := Op.Fld if reg_class(f, n.rs1) == .Fp else Op.Ld
-					append(&out, mk_frame(mk_i(op, s, NO_REG, 0), slot_of(f, slot, n.rs1)))
+					reload(&out, f, n.rs1, s, slot, remat, remat_val)
 					n.rs1 = s
 				}
 			}
@@ -769,8 +798,7 @@ regalloc_linear :: proc(f: ^MFunction, check: bool, coalesce := true) -> Regallo
 					n.rs2 = a
 				} else {
 					s := scratch(f, n.rs2, 1)
-					op := Op.Fld if reg_class(f, n.rs2) == .Fp else Op.Ld
-					append(&out, mk_frame(mk_i(op, s, NO_REG, 0), slot_of(f, slot, n.rs2)))
+					reload(&out, f, n.rs2, s, slot, remat, remat_val)
 					n.rs2 = s
 				}
 			}
@@ -1062,4 +1090,36 @@ loop_depths :: proc(succs: [][dynamic]u32) -> []i32 {
 		}
 	}
 	return depth
+}
+
+// Successor blocks of every MIR block: branch, jump and jump table targets,
+// plus the next block when the last instruction can fall through.
+mir_successors :: proc(f: ^MFunction) -> [][dynamic]u32 {
+	nb := len(f.blocks)
+	succ_list := make([][dynamic]u32, nb, context.temp_allocator)
+	for b in 0 ..< nb {
+		succ_list[b] = make([dynamic]u32, context.temp_allocator)
+		insts := block_insts(f, u32(b))
+		falls := true
+		for &inst in insts {
+			if has_block_target(&inst) {
+				append(&succ_list[b], inst.block)
+			} else if inst.pseudo == .Jt {
+				append(&succ_list[b], ..f.jump_tables[inst.imm].targets)
+			}
+		}
+		if len(insts) > 0 {
+			last := &insts[len(insts) - 1]
+			// no fallthrough after an unconditional jump, a return, a jump
+			// table, or the ebreak of an IR `unreachable` (it traps)
+			if last.pseudo == .J || last.pseudo == .Ret || last.pseudo == .Jt ||
+			   (last.pseudo == .None && (last.op == .Ebreak || (last.op == .Jal && last.rd == ZERO))) {
+				falls = false
+			}
+		}
+		if falls && b + 1 < nb {
+			append(&succ_list[b], u32(b + 1))
+		}
+	}
+	return succ_list
 }

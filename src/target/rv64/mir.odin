@@ -213,6 +213,9 @@ MFunction :: struct {
 	// Extension facts isel knows from the ABI (signext / zeroext values
 	// received in registers), for ext_elim.
 	known_ext:  [dynamic]Known_Ext,
+	// Registers holding constants hoisted out of loops (hoist.odin): the
+	// allocator gives them only registers that cost nothing extra.
+	hoisted:    [dynamic]Reg,
 	jump_tables: [dynamic]Jump_Table,
 	cur_block:  u32,
 	frame_size: i64, // set by lower_frame

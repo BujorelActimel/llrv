@@ -55,6 +55,7 @@ Codegen_Options :: struct {
 	// not included.
 	emit_asm: bool,
 	no_ext_elim: bool, // skip extension elimination (ext_elim.odin)
+	no_hoist:    bool, // skip constant hoisting out of loops (hoist.odin)
 }
 
 Codegen_Result :: struct {
@@ -63,6 +64,7 @@ Codegen_Result :: struct {
 	ms:     [Codegen_Phase]f64,
 	ra:     Regalloc_Stats, // totals over all functions (linear allocator)
 	ext:    Ext_Elim_Stats,
+	hoist:  Hoist_Stats,
 }
 
 // Reports unsupported input and stops. Code generation never skips
@@ -119,6 +121,11 @@ compile_module :: proc(m: ^ir.Module, opts: Codegen_Options = {}) -> Codegen_Res
 			st := ext_elim(mf)
 			res.ext.rewritten += st.rewritten
 			res.ext.deleted += st.deleted
+		}
+		if !opts.no_hoist {
+			st := hoist_constants(mf)
+			res.hoist.hoisted += st.hoisted
+			res.hoist.constants += st.constants
 		}
 		lap(&res, .Peephole, &t)
 		naive := opts.regalloc == .Naive || mf.returns_twice

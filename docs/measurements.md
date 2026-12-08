@@ -215,3 +215,7 @@ Every entry: date, machine, build, input, command, result.
 
 - Unoptimized input after these: speedtest1 61.1% (from 56.7%).
 - Extension elimination: static speedtest1 binary 229,428 -> about 226,000 instructions; excess extension instructions against LLVM's backend (andi 255, slli/srai/srli by 32/48/56) about 6,500 -> about 4,000. Cost 6 ms of 150 on sqlite3.ll (new `peephole` phase in `-time`); switch: `-no-ext-elim`.
+| + rematerialization of spilled short `li` registers (alone: no change) and constant hoisting into loop preheaders (`hoist.odin`), hoisted constants restricted to registers that add no callee save | **84.6%** | **90.8%** | 86.4% | 88.5% | 78.1% |
+
+- Hoisting is a mixed result: mandel +4.1, sieve +1.7, but bintree -0.3, fib -0.9, strings -0.8, speedtest1 -0.7 points. Two earlier variants were worse: all loop constants at function entry (geomean 83.8%; small looping functions such as `classend` paid callee-saved saves per call), and preheader placement where a constant only took a free register (83.8%; in `luaV_execute` none was free, so nothing changed). Cost on sqlite3.ll (SSA input): peephole 6 -> 14 ms, regalloc 65 -> 72 ms. Switch: `-no-hoist`.
+- The allocation checker caught a miscompile during development: in SQLite's `quickscan` (irreducible CFG) the DFS treated an edge into a non-dominating block as a back edge, so a "preheader" did not dominate the loop. Loops whose reverse walk reaches the entry are now rejected. `loop_depths` has the same approximation but only for spill weights.
