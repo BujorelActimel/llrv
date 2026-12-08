@@ -36,7 +36,7 @@ What exists: parser, IR (now with `undef`), verifier, printer; RV64IMD encoder; 
 | clang -O0 | 56% | 47-69% |
 | llrv, naive allocator | about 5% | 3-12% |
 | llrv, linear scan (today's input) | 52.5% | 40-67% |
-| llrv, linear scan on LLVM-mem2reg input | **71.5%** | 64-79% |
+| llrv on LLVM-mem2reg input (Dec 8) | **89.5%** | 81-101% |
 | LLVM backend only (clang -O1 without IR passes) on the same mem2reg input | 93.2% | 89-102% |
 
 - sqlite3 `.text`: 1.1 MB (naive 7.5 MB, clang -O1 1.0 MB). Peak RSS 71 MB (clang -O1: 352 MB).
@@ -69,7 +69,7 @@ Biggest uncertainty: how close simple passes get to LLVM -O1's instcombine, SROA
 6. **Allocator, round 2.** Done 2026-12-06: a0-a7 / fa0-fa7 allocatable, copy hints, spill slot sharing, frame ordered by accesses, direct phi copies, spill cost. Proxy geomean 22.7% -> 27.3% (unoptimized IR), 10.0% -> 16.9% (SSA input). Still open: lifetime intervals with holes, splitting, copy coalescing (what SSA input needs; `measurements.md`), and profiling regalloc time.
 7. ~~isel patterns~~ (Dec 7): zero register, constant reuse, immediate forms, address folding into loads/stores, compare-and-branch fusion. Proxy 27.3% -> 35.9% (unopt), 16.9% -> 18.6% (SSA). Possible follow-ups: `%pcrel_lo` folding of global addresses into the access, jump tables.
 7b. ~~Allocator round 3~~ (Dec 7): lifetime holes, copy coalescing, jump tables and binary-search switches, real loop depths. SSA input 18.6% -> 71.5%. Still open: live-range splitting, rematerialization of constants instead of spilling, spill reload forwarding.
-7c. **Find the remaining backend gap** (llrv at 76.7% of LLVM's backend on the same input): compare hot functions against `llc` output, one pattern at a time.
+7c. **Find the remaining backend gap** (Dec 7-8, with `tools/insnprof`): inline small memory intrinsics, extension elimination, constant hoisting, branch cleanup, constant branch folding and phi switch threading. llrv 76.7% -> 96.0% of LLVM's backend on the same input (`measurements.md`). Still open: `sqlite3VdbeExec` (about 30% of speedtest1's gap), shrink-wrapping (early returns before the prologue), the mandel loss from threading, global address sharing (one `auipc` per global access).
 8. **mem2reg** (Mihai): dominator tree, phi placement (Cytron et al., or Braun et al.), renaming; compared against `LLVM_PREPASS=mem2reg`.
 9. **Gap-report tooling**: our IR vs `opt` per pass and per function (instruction, load, store, phi counts), so the passes have a to-do list.
 10. **Core passes** (Mihai, M4), presets and the ablation script.
