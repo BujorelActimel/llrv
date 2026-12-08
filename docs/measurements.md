@@ -249,3 +249,13 @@ Every entry: date, machine, build, input, command, result.
 
 - Executed instructions by mnemonic, llrv vs LLVM's backend (speedtest1, mem2reg input): the 13.7M gap is spread out. Largest items: sp reloads +3.1M (1.9M of it in `sqlite3VdbeExec`), `mv` +2.5M (spread over small B-tree functions), `li` +1.4M, then `slliw`/`addiw`/`mul`/`lw`/`ld` at +0.7 to +1.5M each. Jumps are even (4.3M vs 4.0M). Spill stores are fewer than LLVM's.
 - Spill cost experiment (cost = loop-weighted uses / interval length today): / sqrt(length) 90.9%, unnormalized 87.4%, current 91.2%. Kept. The VDBE reloads need live-range splitting, not a different whole-interval choice.
+
+## 2026-12-08: splitting coalesced groups (negative result, reverted)
+
+- Diagnosis (luaV_execute, mandel): the hot spills are coalesced groups. Copy coalescing joins short hot FP temporaries (the operands of arithmetic opcodes, phis of `fld`/`fcvt`) with the long-lived double phis mem2reg makes from the function's local `lua_Number` variables. The merged interval crosses calls, may only take one of 12 callee-saved FP registers, and the other ~17 are spilled whole, hot parts included.
+- Tried, all with tests passing (geomean, current 91.2%):
+  - no coalescing between a call-crossing and a non-crossing register: 49.7% (every loop-carried phi keeps its copy);
+  - splitting a group back into all its members when it would be spilled: 48.6% (members are still spilled, and every copy between them becomes a reload and a store; `lvm.o` +52%);
+  - peeling off only dense members that do not cross a call, the rest staying one group: 76.9% (mandel 103% -> 68%). The 5 peeled members in `luaV_execute` sit in depth-4 blocks (weight 79,001); their copies back into the spilled group sit in the dispatch latch (weight 3,000) but run on every bytecode (5.4M times), while the members' own work runs only in the float opcodes;
+  - also requiring the member's own work to outweigh its group copies: no change (same static weights).
+- Conclusion: inside an interpreter loop every opcode body has the same loop depth, so loop-depth weights cannot separate hot from cold paths, and any splitting decision built on them is a guess. Splitting needs block frequency estimates first (branch probability heuristics in the style of Ball and Larus / LLVM's BranchProbabilityInfo, propagated to block frequencies). Reverted.
