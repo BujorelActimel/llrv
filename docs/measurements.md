@@ -235,3 +235,6 @@ Every entry: date, machine, build, input, command, result.
 
 - Phi switch threading (`jump_after_copies` in isel): an edge into a block holding only phis and a `switch`/`br` on one of them, whose incoming value on the edge is a constant, jumps straight to the selected successor after its phi copies (the `cleanup.dest` pattern mem2reg leaves; LLVM's backend gets it from tail duplication). Ablation with `-no-thread`: 89.2% -> 89.5% geomean; speedtest1 +1.0, fib +2.3, bintree +0.8, strings +0.7, sieve +0.3, but mandel -3.3 (104.0% -> 100.7%), not yet explained. On by default for the net gain and speedtest1.
 - mandel above 100%: llrv on the mem2reg input executes fewer instructions than clang -O1 (full IR pipeline). An instruction count, not a speed claim.
+| + shrink-wrapping of early exits (`shrink.odin`): the entry block's test runs before the prologue when one successor only returns | **89.6%** | **96.1%** | 93.6% | 100.7% | 81.1% |
+
+- Applies to 101 of 2,490 functions in sqlite3.ll. Small effect: bintree +0.3, speedtest1 +0.2 (strings -0.3 is within the run-to-run variation of that benchmark). Cost about 1 ms on sqlite3.ll. Switch: `-no-shrink`. LLVM's ShrinkWrap is more general (any region that needs no frame); this only covers the entry test.

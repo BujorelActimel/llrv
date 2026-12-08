@@ -58,6 +58,7 @@ Codegen_Options :: struct {
 	no_ext_elim: bool, // skip extension elimination (ext_elim.odin)
 	no_hoist:    bool, // skip constant hoisting out of loops (hoist.odin)
 	no_branch:   bool, // skip branch cleanup after frame lowering (branch.odin)
+	no_shrink:   bool, // skip shrink-wrapping of early exits (shrink.odin)
 	no_thread:   bool, // isel: no jumps past switches on constant phis
 }
 
@@ -69,6 +70,7 @@ Codegen_Result :: struct {
 	ext:    Ext_Elim_Stats,
 	hoist:  Hoist_Stats,
 	branch: Branch_Stats,
+	shrink: Shrink_Stats,
 }
 
 // Reports unsupported input and stops. Code generation never skips
@@ -146,6 +148,9 @@ compile_module :: proc(m: ^ir.Module, opts: Codegen_Options = {}) -> Codegen_Res
 		}
 		lap(&res, .Regalloc, &t)
 		lower_frame(mf)
+		if !opts.no_shrink {
+			res.shrink.wrapped += shrink_wrap(mf).wrapped
+		}
 		if !opts.no_branch {
 			st := branch_cleanup(mf)
 			res.branch.threaded += st.threaded
