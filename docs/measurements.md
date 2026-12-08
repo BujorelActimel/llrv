@@ -244,3 +244,8 @@ Every entry: date, machine, build, input, command, result.
 | + shrink-wrapping follows the early-return path through jumps and fallthroughs (up to 4 blocks, e.g. a store block falling into the shared epilogue) | **91.2%** | **97.8%** | 95.0% | 103.2% | 81.9% |
 
 - 118 of 2,490 sqlite3.ll functions now wrapped (was 101). bintree +1.2 (`luaH_finishset`-style helpers), sieve +0.6, speedtest1 +0.3.
+
+## 2026-12-08: where the rest of the speedtest1 gap is
+
+- Executed instructions by mnemonic, llrv vs LLVM's backend (speedtest1, mem2reg input): the 13.7M gap is spread out. Largest items: sp reloads +3.1M (1.9M of it in `sqlite3VdbeExec`), `mv` +2.5M (spread over small B-tree functions), `li` +1.4M, then `slliw`/`addiw`/`mul`/`lw`/`ld` at +0.7 to +1.5M each. Jumps are even (4.3M vs 4.0M). Spill stores are fewer than LLVM's.
+- Spill cost experiment (cost = loop-weighted uses / interval length today): / sqrt(length) 90.9%, unnormalized 87.4%, current 91.2%. Kept. The VDBE reloads need live-range splitting, not a different whole-interval choice.
