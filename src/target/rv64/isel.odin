@@ -356,6 +356,7 @@ Edge :: struct {
 	mblock: u32,
 	pred:   u32,
 	succ:   u32,
+	thread: bool, // may jump past succ (jump_after_copies)
 }
 
 class_of :: proc(m: ^ir.Module, t: ir.Type_Id) -> Reg_Class {
@@ -409,7 +410,7 @@ isel_function :: proc(cg: ^Codegen, f: ^ir.Function, id: u32) -> ^MFunction {
 		e := s.edges[i]
 		start_block(&s, e.mblock)
 		phi_copies(&s, e.pred, e.succ)
-		push(mf, mk_j(s.block[e.succ]))
+		push(mf, mk_j(jump_after_copies(&s, e.pred, e.succ, e.thread)))
 	}
 	return mf
 }
@@ -590,7 +591,7 @@ select_inst :: proc(s: ^Isel, ii: u32, bi: u32) {
 		// lowered as copies at the end of each predecessor (phi_copies)
 	case .Br:
 		phi_copies(s, bi, ir.value_index(inst.ops[0]))
-		push(s.mf, mk_j(s.block[ir.value_index(inst.ops[0])]))
+		push(s.mf, mk_j(jump_after_copies(s, bi, ir.value_index(inst.ops[0]), true)))
 	case .Cond_Br:
 		select_cond_br(s, inst, bi)
 	case .Ret:
@@ -1662,12 +1663,85 @@ edge_target :: proc(s: ^Isel, pred, succ: u32) -> u32 {
 		return s.block[succ]
 	}
 	e := new_block(s.mf)
-	append(&s.edges, Edge{e, pred, succ})
+	append(&s.edges, Edge{e, pred, succ, true})
+	return e
+}
+
+// Where the edge pred -> succ jumps once its phi copies are done: succ, or,
+// when succ holds only phis and a switch or branch on one of them whose
+// incoming value from pred is a constant, straight to the successor that
+// constant selects (through an edge block for that successor's phis, which
+// is not threaded further, so this terminates). Every value succ defines is
+// a phi, already assigned by the copies, so skipping it is safe. This is
+// the `cleanup.dest` pattern left by mem2reg: `switch (phi [0, %a], ...)`.
+@(private)
+jump_after_copies :: proc(s: ^Isel, pred, succ: u32, thread: bool) -> u32 {
+	if !thread || s.cg.no_thread {
+		return s.block[succ]
+	}
+	f := s.f
+	blk := f.blocks[succ]
+	term := &f.insts[blk.last]
+	cond: ir.Value
+	#partial switch term.op {
+	case .Switch:  cond = ir.switch_cond(f, term)
+	case .Cond_Br: cond = term.ops[0]
+	case:          return s.block[succ]
+	}
+	if ir.value_tag(cond) != .Inst || f.nodes[ir.value_index(cond)].block != succ {
+		return s.block[succ]
+	}
+	// only phis before the terminator
+	for ii := blk.first; ii != blk.last; ii = f.nodes[ii].next {
+		if f.insts[ii].op != .Phi {
+			return s.block[succ]
+		}
+	}
+	phi := &f.insts[ir.value_index(cond)]
+	if phi.op != .Phi {
+		return s.block[succ]
+	}
+	pred_v := ir.make_value(.Block, pred)
+	v := ir.NONE
+	for k in 0 ..< ir.phi_count(phi) {
+		if ir.phi_block(f, phi, k) == pred_v {
+			v = ir.phi_value(f, phi, k)
+			break
+		}
+	}
+	if v == ir.NONE || ir.value_tag(v) != .Const || s.m.consts[ir.value_index(v)].kind != .Int {
+		return s.block[succ]
+	}
+	k, _ := const_imm(s, v)
+	to: ir.Value
+	if term.op == .Cond_Br {
+		to = term.ops[1] if k != 0 else term.ops[2]
+	} else {
+		to = ir.switch_default(f, term)
+		for c in 0 ..< ir.switch_cases(term) {
+			if cv, ok := const_imm(s, ir.switch_case_value(f, term, c)); ok && cv == k {
+				to = ir.switch_case_block(f, term, c)
+				break
+			}
+		}
+	}
+	t := ir.value_index(to)
+	if !has_phis(s, t) {
+		return s.block[t]
+	}
+	e := new_block(s.mf)
+	append(&s.edges, Edge{e, succ, t, false})
 	return e
 }
 
 @(private)
 select_cond_br :: proc(s: ^Isel, inst: ^ir.Inst, bi: u32) {
+	// constant condition (`br i1 true` is left by mem2reg in `for (;;)`
+	// loops): a jump; the other successor gets no edge from here
+	if k, ok := const_imm(s, inst.ops[0]); ok && ir.value_tag(inst.ops[0]) == .Const && s.m.consts[ir.value_index(inst.ops[0])].kind == .Int {
+		push(s.mf, mk_j(edge_target(s, bi, ir.value_index(inst.ops[1 if k != 0 else 2]))))
+		return
+	}
 	then_t := edge_target(s, bi, ir.value_index(inst.ops[1]))
 	else_t := edge_target(s, bi, ir.value_index(inst.ops[2]))
 	next := s.mf.cur_block + 1

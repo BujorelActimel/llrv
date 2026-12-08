@@ -31,6 +31,7 @@ options:
   -no-ext-elim    skip machine extension elimination
   -no-hoist       skip hoisting constants out of loops
   -no-branch      skip branch threading and inversion after frame lowering
+  -no-thread      isel: no jumps past switches on phis that are constant on the edge
 
 middle-end (docs/passes.md):
   -passes=<list>        run these passes / presets, comma-separated
@@ -124,6 +125,7 @@ main :: proc() {
 		case "-no-ext-elim":     cg_opts.no_ext_elim = true
 		case "-no-hoist":        cg_opts.no_hoist = true
 		case "-no-branch":       cg_opts.no_branch = true
+		case "-no-thread":       cg_opts.no_thread = true
 		case "-h", "--help":
 			fmt.print(USAGE)
 			return

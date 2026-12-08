@@ -30,6 +30,7 @@ Codegen :: struct {
 	syms: []obj.Symbol_Id, // per ir global
 	libcalls: map[string]obj.Symbol_Id, // runtime functions not declared by the module
 	alloc: mem.Allocator, // module lifetime (the object and everything in it)
+	no_thread: bool, // isel: no jumps past constant phi switches (jump_after_copies)
 }
 
 Codegen_Phase :: enum {
@@ -57,6 +58,7 @@ Codegen_Options :: struct {
 	no_ext_elim: bool, // skip extension elimination (ext_elim.odin)
 	no_hoist:    bool, // skip constant hoisting out of loops (hoist.odin)
 	no_branch:   bool, // skip branch cleanup after frame lowering (branch.odin)
+	no_thread:   bool, // isel: no jumps past switches on constant phis
 }
 
 Codegen_Result :: struct {
@@ -82,7 +84,7 @@ compile_module :: proc(m: ^ir.Module, opts: Codegen_Options = {}) -> Codegen_Res
 	o.file_name = base_name(m.source_filename if m.source_filename != "" else m.path)
 	o.sections = make([dynamic]obj.Section, context.allocator)
 	o.symbols = make([dynamic]obj.Symbol, context.allocator)
-	cg := Codegen{m = m, o = o, alloc = context.allocator}
+	cg := Codegen{m = m, o = o, alloc = context.allocator, no_thread = opts.no_thread}
 	cg.e = Emitter{o = o, text = obj.add_section(o, ".text", .Text, 4), alloc = context.allocator}
 	cg.e.fixups = make([dynamic]Fixup, cg.alloc)
 	cg.libcalls = make(map[string]obj.Symbol_Id, cg.alloc)

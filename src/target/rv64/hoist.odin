@@ -231,8 +231,8 @@ natural_loops :: proc(succs: [][dynamic]u32) -> Loops {
 		// preheader: the only predecessor of h outside the loop
 		pre := NO_BLOCK
 		for p in preds[h] {
-			if mark[p] == stamp {
-				continue
+			if mark[p] == stamp || state[p] == 0 {
+				continue // inside, or unreachable from the entry
 			}
 			if pre != NO_BLOCK && pre != p {
 				pre = NO_BLOCK
@@ -254,7 +254,7 @@ natural_loops :: proc(succs: [][dynamic]u32) -> Loops {
 				continue
 			}
 			for p in preds[x] {
-				if mark[p] != stamp {
+				if mark[p] != stamp && state[p] != 0 {
 					pre = NO_BLOCK
 				}
 			}

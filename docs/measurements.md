@@ -230,3 +230,8 @@ Every entry: date, machine, build, input, command, result.
 - The jump-only blocks are mostly phi-edge blocks whose moves the allocator coalesced away, so every dispatch in `luaV_execute` paid an extra `j`. mandel: `luaV_execute` is now 96.9% of LLVM's backend (99% of the remaining gap).
 - Static speedtest1: `b<cc> next; j` pairs 1,709 -> 700 (LLVM's backend: 424).
 - Cost on sqlite3.ll: about 1.4 ms (frame phase 2.4 -> 3.7 ms). Switch: `-no-branch`.
+| + constant `br i1` as a jump in isel (mem2reg leaves `br i1 true` in `for (;;)`; we materialized `true`, hoisted it and spilled it); branch inversion and jump dropping past empty and jump-only blocks | 89.0% | 95.5% | 91.3% | 104.0% | 79.7% |
+| + loop analysis ignores unreachable predecessors (blocks left behind by threading made the Lua dispatch loop lose its preheader); isel threading of phi-only switches (below) | **89.5%** | **96.0%** | 93.6% | 100.7% | 80.9% |
+
+- Phi switch threading (`jump_after_copies` in isel): an edge into a block holding only phis and a `switch`/`br` on one of them, whose incoming value on the edge is a constant, jumps straight to the selected successor after its phi copies (the `cleanup.dest` pattern mem2reg leaves; LLVM's backend gets it from tail duplication). Ablation with `-no-thread`: 89.2% -> 89.5% geomean; speedtest1 +1.0, fib +2.3, bintree +0.8, strings +0.7, sieve +0.3, but mandel -3.3 (104.0% -> 100.7%), not yet explained. On by default for the net gain and speedtest1.
+- mandel above 100%: llrv on the mem2reg input executes fewer instructions than clang -O1 (full IR pipeline). An instruction count, not a speed claim.
