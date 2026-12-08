@@ -51,6 +51,7 @@ Isel :: struct {
 	fold_inv:   []bool,
 	skip:       []bool,
 	zext_load:  []bool, // integer load whose only use is a zext: lbu / lhu / lwu
+	phi_dead:   []bool, // phi whose value no real instruction can read (no copies)
 	alloca_obj: []u32,  // frame object of each alloca
 }
 
@@ -134,6 +135,63 @@ analyze_uses :: proc(s: ^Isel) {
 				for o in inst.ops {
 					note(&uses, count, o, ii, .Other)
 				}
+			}
+		}
+	}
+
+	// Dead phi webs: a phi is live if a non-phi instruction uses it, or a
+	// live phi uses it on an edge that is taken; edges out of `br i1 true`
+	// / `br i1 false` to the other side are not (isel turns those branches
+	// into jumps). mem2reg leaves such webs for function-scope locals in
+	// loops: the value goes around the loop through phis, and its one real
+	// use is only reached through a constant branch's dead edge (LLVM folds
+	// the branch in isel, and the web dies the same way). Dead phis get no
+	// copies, so the web costs neither registers nor moves.
+	s.phi_dead = make([]bool, n, context.temp_allocator)
+	{
+		live := make([]bool, n, context.temp_allocator)
+		work: [dynamic]u32
+		work.allocator = context.temp_allocator
+		for u in uses {
+			if f.insts[u.def].op == .Phi && f.insts[u.user].op != .Phi && !live[u.def] {
+				live[u.def] = true
+				append(&work, u.def)
+			}
+		}
+		// is the edge pred -> succ (IR blocks) taken?
+		taken :: proc(s: ^Isel, pred, succ: u32) -> bool {
+			f := s.f
+			last := f.blocks[pred].last
+			if last == ir.NO_INDEX {
+				return true
+			}
+			t := &f.insts[last]
+			if t.op != .Cond_Br || ir.value_tag(t.ops[0]) != .Const || s.m.consts[ir.value_index(t.ops[0])].kind != .Int {
+				return true
+			}
+			k, _ := const_imm(s, t.ops[0])
+			return ir.value_index(t.ops[1 if k != 0 else 2]) == succ
+		}
+		for len(work) > 0 {
+			p := pop(&work)
+			phi := &f.insts[p]
+			succ := f.nodes[p].block
+			for k in 0 ..< ir.phi_count(phi) {
+				v := ir.phi_value(f, phi, k)
+				if ir.value_tag(v) != .Inst {
+					continue
+				}
+				x := ir.value_index(v)
+				if f.insts[x].op != .Phi || live[x] || !taken(s, ir.value_index(ir.phi_block(f, phi, k)), succ) {
+					continue
+				}
+				live[x] = true
+				append(&work, x)
+			}
+		}
+		for bi := f.first_block; bi != ir.NO_INDEX; bi = f.blocks[bi].next {
+			for ii := f.blocks[bi].first; ii != ir.NO_INDEX && f.insts[ii].op == .Phi; ii = f.nodes[ii].next {
+				s.phi_dead[ii] = !live[ii]
 			}
 		}
 	}
@@ -1615,6 +1673,9 @@ phi_copies :: proc(s: ^Isel, pred, succ: u32) {
 	copies: [dynamic]Copy
 	copies.allocator = context.temp_allocator
 	for ii := f.blocks[succ].first; ii != ir.NO_INDEX && f.insts[ii].op == .Phi; ii = f.nodes[ii].next {
+		if s.phi_dead[ii] {
+			continue
+		}
 		phi := &f.insts[ii]
 		found := false
 		for k in 0 ..< ir.phi_count(phi) {

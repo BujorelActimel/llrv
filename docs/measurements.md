@@ -259,3 +259,15 @@ Every entry: date, machine, build, input, command, result.
   - peeling off only dense members that do not cross a call, the rest staying one group: 76.9% (mandel 103% -> 68%). The 5 peeled members in `luaV_execute` sit in depth-4 blocks (weight 79,001); their copies back into the spilled group sit in the dispatch latch (weight 3,000) but run on every bytecode (5.4M times), while the members' own work runs only in the float opcodes;
   - also requiring the member's own work to outweigh its group copies: no change (same static weights).
 - Conclusion: inside an interpreter loop every opcode body has the same loop depth, so loop-depth weights cannot separate hot from cold paths, and any splitting decision built on them is a guess. Splitting needs block frequency estimates first (branch probability heuristics in the style of Ball and Larus / LLVM's BranchProbabilityInfo, propagated to block frequencies). Reverted.
+
+## 2026-12-08: dead phi webs (found by reading LLVM's pipeline)
+
+- LLVM's `luaV_execute` (same mem2reg input) uses no callee-saved FP register and no FP stack slot. `llc -print-after-all`: after `detect-dead-lanes`, 149 FP phis are `dead ... = PHI undef ...`. The webs are mem2reg's phis for function-scope `lua_Number` locals: the value goes around the dispatch loop through phis, and its one real use (`fmul` in OP_MUL) is reached from the loop-carried value only over the dead edge of a `br i1 false`. SelectionDAG folds the branch and drops the edge, and the web dies.
+- llrv folded the branch too (today) but kept the phi copies on the other edges, which kept each other live in a cycle; coalescing then joined the hot `fld`/`fcvt` temporaries into these webs, and the spills followed (see the splitting attempt above).
+- Fix in isel (`analyze_uses`): a phi is live if a non-phi instruction uses it, or a live phi uses it over a taken edge (not the dead side of a constant branch); dead phis get no copies.
+
+| step (SSA input) | geomean | share of LLVM backend | lua fib | mandel | speedtest1 |
+|---|---|---|---|---|---|
+| + dead phi webs not lowered | **91.8%** | **98.4%** | 95.0% | 107.5% | 81.9% |
+
+- `lvm.o` text 26,350 -> 25,694 bytes. Other benchmarks unchanged. No switch of its own (it only removes copies whose values are never read).
