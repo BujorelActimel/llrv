@@ -61,6 +61,7 @@ Codegen_Options :: struct {
 	no_branch:   bool, // skip branch cleanup after frame lowering (branch.odin)
 	no_shrink:   bool, // skip shrink-wrapping of early exits (shrink.odin)
 	no_tail_dup: bool, // branch cleanup without tail duplication
+	no_sched:    bool, // skip instruction scheduling (sched.odin)
 	no_thread:   bool, // isel: no jumps past switches on constant phis
 	no_const_divmul: bool, // isel: keep div / rem / mul by constants
 }
@@ -74,6 +75,7 @@ Codegen_Result :: struct {
 	hoist:  Hoist_Stats,
 	branch: Branch_Stats,
 	shrink: Shrink_Stats,
+	sched:  Sched_Stats,
 }
 
 // Reports unsupported input and stops. Code generation never skips
@@ -158,6 +160,9 @@ compile_module :: proc(m: ^ir.Module, opts: Codegen_Options = {}) -> Codegen_Res
 			st := branch_cleanup(mf, !opts.no_tail_dup)
 			res.branch.threaded += st.threaded
 			res.branch.inverted += st.inverted
+		}
+		if !opts.no_sched {
+			res.sched.moved += schedule(mf).moved
 		}
 		lap(&res, .Frame, &t)
 		emit_function(&cg.e, mf)
