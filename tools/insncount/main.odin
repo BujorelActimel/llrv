@@ -4,9 +4,9 @@ package main
 // 7: "dynamic instruction counts can serve as a provisional, clearly
 // labelled proxy, never as a performance result").
 //
-// Builds Lua (the census corpus) and SQLite speedtest1 three times from the
-// same .ll files: with llrv, clang -O0 and clang -O1. Runs each benchmark
-// under qemu with the instruction-count plugin, checks that all three
+// Builds Lua (the census corpus) and SQLite speedtest1 four times from the
+// same .ll files: with llrv, clang -O0, clang -O1 and clang -O2. Runs each
+// benchmark under qemu with the instruction-count plugin, checks that all
 // builds print the same output, and reports executed instructions and
 // "speed relative to -O1" = insns(-O1) / insns(x), with the geomean.
 //
@@ -33,10 +33,11 @@ Variant :: enum {
 	Llrv,
 	Clang_O0,
 	Clang_O1,
+	Clang_O2,
 	Llvm_Backend, // only with LLVM_PREPASS
 }
 
-VARIANT_NAMES := [Variant]string{.Llrv = "llrv", .Clang_O0 = "clang -O0", .Clang_O1 = "clang -O1", .Llvm_Backend = "LLVM backend"}
+VARIANT_NAMES := [Variant]string{.Llrv = "llrv", .Clang_O0 = "clang -O0", .Clang_O1 = "clang -O1", .Clang_O2 = "clang -O2", .Llvm_Backend = "LLVM backend"}
 
 Bench :: struct {
 	name: string,
@@ -54,7 +55,7 @@ main :: proc() {
 	exes: [Variant][2]string
 	prepass := common.env("LLVM_PREPASS", "") != ""
 	variants: [dynamic]Variant
-	append(&variants, Variant.Llrv, Variant.Clang_O0, Variant.Clang_O1)
+	append(&variants, Variant.Llrv, Variant.Clang_O0, Variant.Clang_O1, Variant.Clang_O2)
 	if prepass {
 		append(&variants, Variant.Llvm_Backend) // after .Llrv, which writes the prepass files
 	}
@@ -77,7 +78,8 @@ main :: proc() {
 				pre := common.repo("build", "prepass", common.cat(common.stem_of(ll), ".ll"))
 				append(&cmd, "-O1", "-Xclang", "-disable-llvm-passes", "-c", pre, "-o", o)
 			} else {
-				append(&cmd, "-O0" if v == .Clang_O0 else "-O1", "-c", ll, "-o", o)
+				opt := "-O0" if v == .Clang_O0 else "-O2" if v == .Clang_O2 else "-O1"
+				append(&cmd, opt, "-c", ll, "-o", o)
 			}
 			common.must(..cmd[:])
 		}
@@ -109,12 +111,12 @@ main :: proc() {
 
 	only := os.args[1:]
 	fmt.println("dynamic instruction counts under qemu: a PROXY, not a performance measurement")
-	fmt.printf("%-16s %15s %15s %15s %10s %10s", "benchmark", "clang -O1", "clang -O0", "llrv", "-O0 vs O1", "llrv vs O1")
+	fmt.printf("%-16s %15s %15s %15s %15s %10s %10s %10s", "benchmark", "clang -O1", "clang -O0", "clang -O2", "llrv", "-O0 vs O1", "-O2 vs O1", "llrv vs O1")
 	if prepass {
 		fmt.printf(" %15s %10s %10s", "LLVM backend", "be vs O1", "llrv vs be")
 	}
 	fmt.println()
-	log_o0, log_llrv, log_be, log_lb: f64
+	log_o0, log_o2, log_llrv, log_be, log_lb: f64
 	n := 0
 	fail := false
 	for b in benches {
@@ -138,9 +140,12 @@ main :: proc() {
 			continue
 		}
 		r0 := f64(counts[.Clang_O1]) / f64(counts[.Clang_O0])
+		r2 := f64(counts[.Clang_O1]) / f64(counts[.Clang_O2])
 		rl := f64(counts[.Clang_O1]) / f64(counts[.Llrv])
-		fmt.printf("%-16s %15s %15s %15s %10s %10s", b.name, group(counts[.Clang_O1]), group(counts[.Clang_O0]), group(counts[.Llrv]), pct(r0), pct(rl))
+		fmt.printf("%-16s %15s %15s %15s %15s %10s %10s %10s", b.name, group(counts[.Clang_O1]), group(counts[.Clang_O0]), group(counts[.Clang_O2]),
+			group(counts[.Llrv]), pct(r0), pct(r2), pct(rl))
 		log_o0 += math.ln(r0)
+		log_o2 += math.ln(r2)
 		log_llrv += math.ln(rl)
 		if prepass {
 			rb := f64(counts[.Clang_O1]) / f64(counts[.Llvm_Backend])
@@ -153,7 +158,7 @@ main :: proc() {
 		n += 1
 	}
 	if n > 0 {
-		fmt.printf("%-16s %15s %15s %15s %10s %10s", "geomean", "", "", "", pct(math.exp(log_o0 / f64(n))), pct(math.exp(log_llrv / f64(n))))
+		fmt.printf("%-16s %15s %15s %15s %15s %10s %10s %10s", "geomean", "", "", "", "", pct(math.exp(log_o0 / f64(n))), pct(math.exp(log_o2 / f64(n))), pct(math.exp(log_llrv / f64(n))))
 		if prepass {
 			fmt.printf(" %15s %10s %10s", "", pct(math.exp(log_be / f64(n))), pct(math.exp(log_lb / f64(n))))
 		}

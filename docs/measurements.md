@@ -271,3 +271,80 @@ Every entry: date, machine, build, input, command, result.
 | + dead phi webs not lowered | **91.8%** | **98.4%** | 95.0% | 107.5% | 81.9% |
 
 - `lvm.o` text 26,350 -> 25,694 bytes. Other benchmarks unchanged. No switch of its own (it only removes copies whose values are never read).
+
+## 2026-12-08: status report, llrv against clang -O0 / -O1 / -O2
+
+Configuration: llrv at `c5a4256` plus the measurement tools of this entry; Homebrew clang/LLVM 23.1.4 for all baselines; corpus flags as in CLAUDE.md, section 3; musl 1.2.5 static, linked with ld.lld; qemu-riscv64 in the project's Docker image; host an Apple M1 Pro (unsuitable for thesis timing, see status.md). llrv runs on the LLVM-mem2reg input (`LLVM_PREPASS=mem2reg`) unless stated otherwise: llrv has no middle-end yet, and mem2reg is the one LLVM pass it borrows. "LLVM backend" is the same mem2reg input through clang -O1 with its IR passes disabled: the same starting point as llrv, LLVM's backend.
+
+Commands: `LLVM_PREPASS=mem2reg make bench-insns` (instruction counts), `make bench-cycles` (cycle estimate), `make bench-compile` (compile time). All builds of every benchmark printed the same output.
+
+### 1. Executed instructions (qemu, a proxy)
+
+Speed relative to clang -O1 = insns(-O1) / insns(x).
+
+| benchmark | clang -O0 | clang -O1 | clang -O2 | llrv | LLVM backend |
+|---|---|---|---|---|---|
+| lua bintree | 62.9% | 100% | 105.6% | 88.7% | 89.2% |
+| lua fib | 53.0% | 100% | 111.4% | 95.0% | 94.6% |
+| lua mandel | 51.3% | 100% | 105.8% | 107.5% | 102.0% |
+| lua sieve | 46.7% | 100% | 104.4% | 89.8% | 94.3% |
+| lua strings | 68.3% | 100% | 101.4% | 89.9% | 91.3% |
+| speedtest1 | 57.5% | 100% | 102.9% | 81.9% | 88.6% |
+| **geomean** | **56.2%** | 100% | **105.2%** | **91.8%** | **93.2%** |
+
+llrv executes 98.4% as many instructions as LLVM's backend on the same input (geomean of insns(backend) / insns(llrv)).
+
+### 2. Estimated cycles on the board's core (llvm-mca, a model)
+
+New tool `tools/cycles` (`make bench-cycles`): every executed block (qemu block counts) timed by `llvm-mca -mcpu=spacemit-x60`, LLVM's scheduling model of the SpacemiT X60 core in the Orange Pi RV2's K1 SoC; cycles = sum of executions x cycles per block. Two ways per block: overlapped (steady state of the block repeated) and isolated (the block once from an empty pipeline). Not modelled: caches beyond L1 hits, branch prediction and its penalties, stalls across block boundaries, errors of the X60 model itself (built from C908 documentation, scalar only). llvm-mca does not model calls and assumes 100 cycles per call by default, which punished every build that inlines less (first run: llrv 70.9%, LLVM backend 75.2%); the tool sets 3 cycles. Sensitivity of the overlapped geomean to that choice, call latency 1 / 3 / 10: llrv 81.8 / 81.4 / 79.7%, LLVM backend 92.0 / 91.3 / 88.7%, clang -O2 104.5 / 104.4 / 104.1%. The conclusions below hold for all three.
+
+Speed relative to clang -O1 = cycles(-O1) / cycles(x), overlapped blocks, call latency 3:
+
+| benchmark | clang -O0 | clang -O1 | clang -O2 | llrv | LLVM backend |
+|---|---|---|---|---|---|
+| lua bintree | 43.6% | 100% | 106.0% | 81.4% | 88.8% |
+| lua fib | 32.2% | 100% | 110.1% | 79.5% | 95.9% |
+| lua mandel | 28.7% | 100% | 103.2% | 90.0% | 94.2% |
+| lua sieve | 28.3% | 100% | 102.0% | 82.1% | 91.4% |
+| lua strings | 48.3% | 100% | 100.8% | 83.7% | 89.8% |
+| speedtest1 | 40.4% | 100% | 104.9% | 72.8% | 88.2% |
+| **geomean** | **36.1%** | 100% | **104.4%** | **81.4%** | **91.3%** |
+
+Isolated blocks give the same picture, slightly closer together: geomean -O0 39.9%, -O2 106.2%, llrv 85.5%, LLVM backend 90.6%.
+
+Estimated IPC (overlapped): clang -O1 0.86-0.97, LLVM backend 0.86-0.95, llrv 0.73-0.89 (fib 0.73 against 0.89 for LLVM's backend on almost the same instruction count, 46.4M against 46.6M).
+
+### 3. Compile time (wall, min of 5 runs; this Mac is noisy, indicative only)
+
+| | Lua (33 files) | SQLite (3 files) | sqlite3.ll alone | peak RSS, sqlite3.ll |
+|---|---|---|---|---|
+| llrv, census input | 1,012 ms | 352 ms | 234 ms | 73 MB |
+| llrv, mem2reg input | 901 ms | 297 ms | 196 ms | 65 MB |
+| clang -O0 -c | 1,630 ms | 1,269 ms | 942 ms | 137 MB |
+| clang -O1 -c | 2,477 ms | 6,363 ms | 5,282 ms | 352 MB |
+| clang -O2 -c | 2,555 ms | 7,350 ms | 6,143 ms | 356 MB |
+
+sqlite3.ll: llrv is 22.6x faster than clang -O1 and 26.2x faster than -O2 (wall, census input), 4.0x faster than -O0. Net of process start-up: 24.9x vs -O1. On Lua's small files the wall numbers are dominated by process start-up (about 24-35 ms per file on this Mac). llrv phases on sqlite3.ll (mem2reg input): parse 35, isel 21, peephole 14, regalloc 76, frame 7, emit 8 ms; total 165 ms.
+
+### 4. Code size (.text, bytes)
+
+| | sqlite3.o | Lua objects |
+|---|---|---|
+| clang -O0 | 1,172,858 | 304,371 |
+| clang -O1 | 1,100,379 | 249,829 |
+| clang -O2 | 1,074,149 | 246,471 |
+| llrv | 924,882 | 250,938 |
+| LLVM backend | 790,682 | 221,435 |
+
+llrv and LLVM's backend do not inline, so they are smaller than -O1 on SQLite; llrv is 17% larger than LLVM's backend on SQLite (tail duplication, no machine CSE, more spill code).
+
+### 5. Reading
+
+- Against the goals: compile time, about 23x faster than clang -O1 on sqlite3.ll, is well past the 5x goal and the 10x stretch, with no middle-end yet. Code quality is at 91.8% of -O1 in instructions but an estimated 81% in cycles; the 80% goal holds in both, but the margin in cycles is small, and the board can move it either way.
+- The instruction proxy overstates llrv: 91.8% -> 81.4%, while LLVM's backend loses less (93.2% -> 91.3%). llrv is at 98% of LLVM's backend in instructions but about 89% in cycles. The difference is in what the instructions cost, not how many there are:
+  - division by constants: `sdiv exact` of a pointer difference by a power of two (`(p - q) / sizeof(T)`) becomes `li; div` in llrv (20 cycles on the X60 model), a shift in LLVM; bintree executes 1.8M `div` that -O1 does not have, fib 0.3M; division by other constants needs the multiply-high form;
+  - multiplication by small constants: `li; mul` (6 cycles latency) where LLVM uses shifts and adds; it counted as a win in the instruction proxy;
+  - instruction order: llrv does not schedule. On an in-order dual-issue core a load's result is ready 4 cycles later in the model, and LLVM's machine scheduler moves independent work into that gap. This contradicts CLAUDE.md, section 4.4 ("instruction scheduling: probably low value on an in-order board"): the estimate says in-order is where it matters most.
+- clang -O2 over -O1: +5.2% in instructions, +4.4% in estimated cycles; so -O1 is a sensible baseline, and the -O2 column bounds what a better middle-end could still give.
+- The middle-end (LLVM's full -O1 IR pipeline against its backend alone) is worth about 9 points in cycles (91.3% -> 100%) against 7 in instructions; inlining is part of it (llvm-mca's default 100-cycle calls made that look like 25 points).
+- Caveat on all of section 2: a scheduling model of a core LLVM itself describes as approximate, no memory hierarchy, no branch penalties. It ranks the builds the same way under every setting tried, which is what it is used for here; absolute IPC values are not predictions.

@@ -34,9 +34,9 @@ SRC     := $(shell find src -name '*.odin')
 OBJ_SRC := $(wildcard src/obj/*.odin)
 RV_SRC  := $(wildcard src/target/rv64/*.odin)
 COMMON  := $(wildcard tools/common/*.odin)
-TOOLS   := link qemu smoke objtest emittest datatest lltest luatest sqlitetest roundtrip gencases elfbench compilebench insncount insnprof
+TOOLS   := link qemu smoke objtest emittest datatest lltest luatest sqlitetest roundtrip gencases elfbench compilebench insncount insnprof cycles
 
-.PHONY: all release debug tools test test-unit test-obj test-emit test-data test-ll test-lua test-sqlite test-smoke roundtrip bench-elf bench-compile bench-insns gencases clean
+.PHONY: all release debug tools test test-unit test-obj test-emit test-data test-ll test-lua test-sqlite test-smoke roundtrip bench-elf bench-compile bench-insns bench-cycles gencases clean
 .SECONDEXPANSION:
 
 all: release
@@ -111,6 +111,10 @@ bench-compile: test-lua test-sqlite $(B)/tools/compilebench $(B)/llrv
 # Runs the program tests first: no numbers from a build that fails them.
 bench-insns: test-lua test-sqlite $(B)/tools/insncount $(B)/llrv
 	LLRV=$(B)/llrv $(B)/tools/insncount
+
+# Estimated cycles (llvm-mca, SpacemiT X60 model) of the bench-insns builds.
+bench-cycles: $(B)/tools/cycles
+	$(B)/tools/cycles
 
 gencases: $(B)/tools/gencases
 	$(B)/tools/gencases

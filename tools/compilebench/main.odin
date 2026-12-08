@@ -11,7 +11,7 @@ package main
 //   - llrv on the same files after `opt -passes=mem2reg` (SSA input, the
 //     code-quality configuration of insncount). The opt run is not timed:
 //     it stands in for llrv's own mem2reg, which does not exist yet;
-//   - clang -O0 -c and clang -O1 -c on the census .ll (the baselines).
+//   - clang -O0 -c, -O1 -c and -O2 -c on the census .ll (the baselines).
 // Then llrv's phase breakdown (-time) and peak memory on sqlite3.ll.
 //
 // llrv has no middle-end passes yet, so "llrv vs clang -O1" compares a
@@ -182,6 +182,9 @@ main :: proc() {
 		measure("clang -O1 -c", inputs[:], runs, args(common.clang(), "--version"), proc(x: Input) -> []string {
 			return clang_cmd("-O1", x)
 		}),
+		measure("clang -O2 -c", inputs[:], runs, args(common.clang(), "--version"), proc(x: Input) -> []string {
+			return clang_cmd("-O2", x)
+		}),
 	}
 	O0, O1 :: 2, 3
 
@@ -242,4 +245,5 @@ main :: proc() {
 	big_in := Input{sq, .Sqlite}
 	fmt.printfln("%-22s %s", "clang -O0 -c", num(peak_mb(clang_cmd("-O0", big_in)), 8))
 	fmt.printfln("%-22s %s", "clang -O1 -c", num(peak_mb(clang_cmd("-O1", big_in)), 8))
+	fmt.printfln("%-22s %s", "clang -O2 -c", num(peak_mb(clang_cmd("-O2", big_in)), 8))
 }
