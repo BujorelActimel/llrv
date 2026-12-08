@@ -1,4 +1,4 @@
-local N = 120
+local N = tonumber(arg and arg[1]) or 120
 local sum = 0
 for y = 0, N - 1 do
   local ci = 2 * y / N - 1

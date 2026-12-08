@@ -1,4 +1,4 @@
-local N = 200000
+local N = tonumber(arg and arg[1]) or 200000
 local flags = {}
 for i = 2, N do flags[i] = true end
 local count = 0

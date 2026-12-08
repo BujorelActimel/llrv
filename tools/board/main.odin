@@ -14,10 +14,18 @@ package main
 // The binaries are static RV64IMD + musl: they run on any RV64GC Linux.
 // Pinned to one core with taskset when the board has it.
 //
+// Sizes: the benchmark inputs of the qemu tools finish in a fraction of a
+// second on real hardware, too short to time; here each runs about 5-20x
+// longer (fib(30), mandel 400, sieve 2,000,000, strings 200,000, bintree
+// depth 14, speedtest1 --size 10). BOARD_SCALE=1 uses the qemu sizes.
+// The load average is printed around every benchmark: on a shared board,
+// other users' work shows up there.
+//
 // Usage: board [benchmark...]   (default: all; run through `make bench-board`)
 // Env:   BOARD (required, ssh destination such as user@host),
 //        BOARD_DIR (default llrv-bench, relative to the remote home),
-//        RUNS (default 5), BOARD_CORE (default 1), SSH (default ssh), SCP (default scp)
+//        RUNS (default 5), BOARD_CORE (default 1), BOARD_PORT (default 22),
+//        BOARD_SCALE (default board; 1 = the qemu sizes), SSH (default ssh), SCP (default scp)
 
 import "core:fmt"
 import "core:math"
@@ -53,6 +61,8 @@ main :: proc() {
 	core := common.env("BOARD_CORE", "1")
 	ssh := common.env("SSH", "ssh")
 	scp := common.env("SCP", "scp")
+	port := common.env("BOARD_PORT", "22")
+	small := common.env("BOARD_SCALE", "") == "1"
 
 	base := common.repo("build", "insncount")
 	builds: [dynamic]Build
@@ -75,9 +85,18 @@ main :: proc() {
 			continue
 		}
 		append(&scripts, s)
-		append(&benches, Bench{common.cat("lua ", common.stem_of(s)), "lua", slice.clone([]string{common.cat("../lua/", common.stem_of(s), ".lua")})})
+		stem := common.stem_of(s)
+		args: [dynamic]string
+		append(&args, common.cat("../lua/", stem, ".lua"))
+		if !small {
+			size := lua_board_size(stem)
+			if size != "" {
+				append(&args, size)
+			}
+		}
+		append(&benches, Bench{common.cat("lua ", stem), "lua", args[:]})
 	}
-	append(&benches, Bench{"speedtest1", "speedtest1", slice.clone([]string{"--size", "1", "--memdb", "--testset", "main"})})
+	append(&benches, Bench{"speedtest1", "speedtest1", slice.clone([]string{"--size", "1" if small else "10", "--memdb", "--testset", "main"})})
 	if only := os.args[1:]; len(only) > 0 {
 		k := 0
 		for b in benches {
@@ -90,24 +109,24 @@ main :: proc() {
 	}
 
 	// copy
-	remote :: proc(ssh, board, cmd: string) -> string {
-		return common.must(ssh, board, cmd)
+	remote :: proc(ssh, port, board, cmd: string) -> string {
+		return common.must(ssh, "-p", port, board, cmd)
 	}
 	mk := strings.builder_make()
 	fmt.sbprintf(&mk, "mkdir -p %s/lua", rdir)
 	for b in builds {
 		fmt.sbprintf(&mk, " %s/%s", rdir, b.tag)
 	}
-	remote(ssh, board, strings.to_string(mk))
+	remote(ssh, port, board, strings.to_string(mk))
 	for b in builds {
-		common.must(scp, "-q", common.path(b.dir, "lua"), common.path(b.dir, "speedtest1"), fmt.tprintf("%s:%s/%s/", board, rdir, b.tag))
+		common.must(scp, "-q", "-P", port, common.path(b.dir, "lua"), common.path(b.dir, "speedtest1"), fmt.tprintf("%s:%s/%s/", board, rdir, b.tag))
 	}
 	cmd: [dynamic]string
-	append(&cmd, scp, "-q")
+	append(&cmd, scp, "-q", "-P", port)
 	append(&cmd, ..scripts[:])
 	append(&cmd, fmt.tprintf("%s:%s/lua/", board, rdir))
 	common.must(..cmd[:])
-	info := remote(ssh, board, "uname -srm; (grep -m1 -E 'isa|uarch' /proc/cpuinfo; grep -m1 -i 'model name' /proc/cpuinfo) 2>/dev/null; nproc")
+	info := remote(ssh, port, board, "uname -srm; (grep -m1 -E 'isa|uarch' /proc/cpuinfo; grep -m1 -i 'model name' /proc/cpuinfo) 2>/dev/null; nproc")
 	fmt.printfln("board %s:\n%s", board, strings.trim_space(info))
 	fmt.printfln("wall time on the board, %d interleaved runs per build; ms (min / median); speed relative to clang -O1 from the minima\n", runs)
 
@@ -123,7 +142,7 @@ main :: proc() {
 		// one ssh session per benchmark: outputs once, then the timed runs
 		sb := strings.builder_make()
 		args := strings.join(bench.args, " ")
-		fmt.sbprintf(&sb, "cd %s && P=''; command -v taskset >/dev/null && P='taskset -c %s'; ", rdir, core)
+		fmt.sbprintf(&sb, "cd %s && P=''; command -v taskset >/dev/null && P='taskset -c %s'; echo \"load $(cut -d' ' -f1 /proc/loadavg)\"; ", rdir, core)
 		for b in builds {
 			fmt.sbprintf(&sb, "(cd %s && $P ./%s %s > ../out_%s.txt 2>&1; echo \"exit %s $?\"); ", b.tag, bench.exe, args, b.tag, b.tag)
 		}
@@ -131,16 +150,17 @@ main :: proc() {
 		for b in builds {
 			fmt.sbprintf(&sb, "cd %s; s=$(date +%%s%%N); $P ./%s %s > /dev/null 2>&1; e=$(date +%%s%%N); cd ..; echo \"t %s $((e - s))\"; ", b.tag, bench.exe, args, b.tag)
 		}
-		strings.write_string(&sb, "done; ")
+		strings.write_string(&sb, "done; echo \"load $(cut -d' ' -f1 /proc/loadavg)\"; ")
 		for b in builds {
 			fmt.sbprintf(&sb, "echo '=== %s'; cat out_%s.txt; ", b.tag, b.tag)
 		}
-		text := remote(ssh, board, strings.to_string(sb))
+		text := remote(ssh, port, board, strings.to_string(sb))
 
 		times := make([][dynamic]f64, len(builds))
 		codes := make([]string, len(builds))
 		outs := make([]strings.Builder, len(builds))
 		cur := -1
+		loads: [dynamic]string
 		tag_index :: proc(builds: []Build, tag: string) -> int {
 			for b, i in builds {
 				if b.tag == tag {
@@ -161,6 +181,9 @@ main :: proc() {
 				continue
 			}
 			f := strings.fields(line)
+			if len(f) == 2 && f[0] == "load" {
+				append(&loads, f[1])
+			}
 			if len(f) == 3 && f[0] == "t" {
 				if i := tag_index(builds[:], f[1]); i >= 0 {
 					ns, _ := strconv.parse_f64(f[2])
@@ -194,7 +217,12 @@ main :: proc() {
 			logs[i] += math.ln(r)
 			fmt.printf(" %20s", fmt.tprintf("%.0f/%.0f %.1f%%", lo, med, 100 * r))
 		}
-		fmt.println()
+		busy := false
+		for l in loads {
+			v, _ := strconv.parse_f64(l)
+			busy ||= v > 0.5
+		}
+		fmt.printfln("   load %s%s", strings.join(loads[:], " -> "), " (busy: others are using the board)" if busy else "")
 		n += 1
 	}
 	if n > 0 {
@@ -205,6 +233,18 @@ main :: proc() {
 		fmt.println()
 	}
 	os.exit(1 if fail else 0)
+}
+
+// Lua benchmark sizes for board runs (the scripts' first argument).
+lua_board_size :: proc(stem: string) -> string {
+	switch stem {
+	case "fib":     return "30"
+	case "mandel":  return "400"
+	case "sieve":   return "2000000"
+	case "strings": return "200000"
+	case "bintree": return "14"
+	}
+	return ""
 }
 
 // speedtest1 prints timings; compare without them (as insncount does).
