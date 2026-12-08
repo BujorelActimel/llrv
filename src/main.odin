@@ -32,6 +32,7 @@ options:
   -no-hoist       skip hoisting constants out of loops
   -no-branch      skip branch threading and inversion after frame lowering
   -no-shrink      skip shrink-wrapping (early exits before the prologue)
+  -no-tail-dup    branch cleanup without duplicating small blocks into jumps
   -no-thread      isel: no jumps past switches on phis that are constant on the edge
 
 middle-end (docs/passes.md):
@@ -127,6 +128,7 @@ main :: proc() {
 		case "-no-hoist":        cg_opts.no_hoist = true
 		case "-no-branch":       cg_opts.no_branch = true
 		case "-no-shrink":       cg_opts.no_shrink = true
+		case "-no-tail-dup":     cg_opts.no_tail_dup = true
 		case "-no-thread":       cg_opts.no_thread = true
 		case "-h", "--help":
 			fmt.print(USAGE)

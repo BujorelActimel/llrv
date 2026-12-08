@@ -59,6 +59,7 @@ Codegen_Options :: struct {
 	no_hoist:    bool, // skip constant hoisting out of loops (hoist.odin)
 	no_branch:   bool, // skip branch cleanup after frame lowering (branch.odin)
 	no_shrink:   bool, // skip shrink-wrapping of early exits (shrink.odin)
+	no_tail_dup: bool, // branch cleanup without tail duplication
 	no_thread:   bool, // isel: no jumps past switches on constant phis
 }
 
@@ -152,7 +153,7 @@ compile_module :: proc(m: ^ir.Module, opts: Codegen_Options = {}) -> Codegen_Res
 			res.shrink.wrapped += shrink_wrap(mf).wrapped
 		}
 		if !opts.no_branch {
-			st := branch_cleanup(mf)
+			st := branch_cleanup(mf, !opts.no_tail_dup)
 			res.branch.threaded += st.threaded
 			res.branch.inverted += st.inverted
 		}

@@ -238,3 +238,6 @@ Every entry: date, machine, build, input, command, result.
 | + shrink-wrapping of early exits (`shrink.odin`): the entry block's test runs before the prologue when one successor only returns | **89.6%** | **96.1%** | 93.6% | 100.7% | 81.1% |
 
 - Applies to 101 of 2,490 functions in sqlite3.ll. Small effect: bintree +0.3, speedtest1 +0.2 (strings -0.3 is within the run-to-run variation of that benchmark). Cost about 1 ms on sqlite3.ll. Switch: `-no-shrink`. LLVM's ShrinkWrap is more general (any region that needs no frame); this only covers the entry test.
+| + tail duplication in branch cleanup: `j T` replaced by a copy of T when T is at most 2 instructions plus a jump or return (the latch `addi; j header` after every VDBE opcode case, small epilogues) | **90.8%** | **97.4%** | 95.0% | 103.2% | 81.6% |
+
+- Every benchmark gains (bintree +0.5, fib +1.4, mandel +2.5, sieve +2.1, strings +0.8, speedtest1 +0.5). sqlite3 `.text` 908 -> 923 KB (+1.6%); frame phase about 4.2 -> 6.3 ms on sqlite3.ll. Switch: `-no-tail-dup`.
