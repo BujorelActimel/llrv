@@ -241,3 +241,6 @@ Every entry: date, machine, build, input, command, result.
 | + tail duplication in branch cleanup: `j T` replaced by a copy of T when T is at most 2 instructions plus a jump or return (the latch `addi; j header` after every VDBE opcode case, small epilogues) | **90.8%** | **97.4%** | 95.0% | 103.2% | 81.6% |
 
 - Every benchmark gains (bintree +0.5, fib +1.4, mandel +2.5, sieve +2.1, strings +0.8, speedtest1 +0.5). sqlite3 `.text` 908 -> 923 KB (+1.6%); frame phase about 4.2 -> 6.3 ms on sqlite3.ll. Switch: `-no-tail-dup`.
+| + shrink-wrapping follows the early-return path through jumps and fallthroughs (up to 4 blocks, e.g. a store block falling into the shared epilogue) | **91.2%** | **97.8%** | 95.0% | 103.2% | 81.9% |
+
+- 118 of 2,490 sqlite3.ll functions now wrapped (was 101). bintree +1.2 (`luaH_finishset`-style helpers), sieve +0.6, speedtest1 +0.3.

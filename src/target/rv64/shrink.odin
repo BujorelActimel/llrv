@@ -21,8 +21,10 @@ package rv64
 //     callee-saved register, except `mv s, x` copies in S: those are sunk
 //     after the prologue, and S, the branch and the tail read x for s
 //     (x is not written after the copy);
-//   - one successor (through jump-only blocks) is a block R made of a
-//     tail and the epilogue (callee-saved and ra reloads, sp restore, ret).
+//   - from one successor, a straight path (jumps and fallthroughs, at most
+//     4 blocks) reaches a return: its instructions before the epilogue
+//     (callee-saved and ra reloads, sp restore) are the tail, copied into
+//     the new return block R'.
 // The prologue block N is inserted right after the entry, so the slow path
 // pays no extra jump when its successor was the entry's fallthrough.
 
@@ -106,46 +108,53 @@ shrink_wrap :: proc(f: ^MFunction) -> Shrink_Stats {
 	}
 	br := insts[br_i]
 
-	// the early-return successor and its tail
-	dest :: proc(f: ^MFunction, b: u32) -> u32 {
+	// The instructions from block b to a return, through jumps and
+	// fallthroughs (at most 4 blocks), without the epilogue and ending in
+	// the ret; ok = false if the path branches or does not return.
+	path_tail :: proc(f: ^MFunction, b: u32) -> (tail: [dynamic]MInst, ok: bool) {
+		tail = make([dynamic]MInst, 0, 8, context.temp_allocator)
 		t := b
-		for _ in 0 ..< len(f.blocks) {
+		for _ in 0 ..< 4 {
+			if t == 0 || int(t) >= len(f.blocks) {
+				return
+			}
 			blk := f.blocks[t]
-			if blk.n == 1 && f.insts[blk.first].pseudo == .J {
-				t = f.insts[blk.first].block
-			} else if blk.n == 0 && int(t) + 1 < len(f.blocks) {
-				t += 1
-			} else {
-				break
+			insts := f.insts[blk.first:][:blk.n]
+			if blk.n > 0 && insts[blk.n - 1].pseudo == .Ret {
+				k := int(blk.n) - 1
+				for k > 0 {
+					inst := &insts[k - 1]
+					ops := operands(inst)
+					is_restore := inst.pseudo == .None && (inst.op == .Ld || inst.op == .Fld) &&
+						(inst.rs1 == SP || inst.rs1 == T6) && int(inst.rd) in SAVED_OR_RA
+					if !(is_restore || ops.def == SP || ops.def == T6) {
+						break
+					}
+					k -= 1
+				}
+				append(&tail, ..insts[:k])
+				append(&tail, insts[blk.n - 1])
+				return tail, true
 			}
-		}
-		return t
-	}
-	// tail length of a return block, or -1
-	tail_of :: proc(f: ^MFunction, b: u32) -> int {
-		blk := f.blocks[b]
-		if blk.n == 0 || f.insts[blk.first + blk.n - 1].pseudo != .Ret {
-			return -1
-		}
-		k := int(blk.n) - 1
-		for k > 0 {
-			inst := &f.insts[int(blk.first) + k - 1]
-			ops := operands(inst)
-			is_restore := inst.pseudo == .None && (inst.op == .Ld || inst.op == .Fld) &&
-				(inst.rs1 == SP || inst.rs1 == T6) && int(inst.rd) in SAVED_OR_RA
-			if !(is_restore || ops.def == SP || ops.def == T6) {
-				break
+			if blk.n > 0 && insts[blk.n - 1].pseudo == .J {
+				append(&tail, ..insts[:blk.n - 1])
+				t = insts[blk.n - 1].block
+				continue
 			}
-			k -= 1
+			// falls through (a branch or jump table in it fails later)
+			append(&tail, ..insts[:])
+			t += 1
 		}
-		return k
+		return
 	}
-	fast, slow := dest(f, br.block), other
+	fast, slow := br.block, other
 	invert := false
-	if tail_of(f, fast) < 0 {
-		fast, slow = dest(f, other), br.block
+	path, pok := path_tail(f, fast)
+	if !pok {
+		fast, slow = other, br.block
 		invert = true
-		if tail_of(f, fast) < 0 {
+		path, pok = path_tail(f, fast)
+		if !pok {
 			return stats
 		}
 	}
@@ -220,11 +229,9 @@ shrink_wrap :: proc(f: ^MFunction) -> Shrink_Stats {
 		return stats
 	}
 	// the fast path's tail, same rules
-	fb := f.blocks[fast]
-	k := tail_of(f, fast)
-	tail := make([dynamic]MInst, 0, k + 1, context.temp_allocator)
-	for i in 0 ..< k {
-		inst := f.insts[int(fb.first) + i]
+	tail := make([dynamic]MInst, 0, len(path), context.temp_allocator)
+	for i in 0 ..< len(path) - 1 {
+		inst := path[i]
 		if !frame_neutral(&inst) || !rewrite(&inst, &alias) {
 			return stats
 		}
@@ -235,7 +242,7 @@ shrink_wrap :: proc(f: ^MFunction) -> Shrink_Stats {
 		clobber(d, &alias)
 		append(&tail, inst)
 	}
-	ret := f.insts[fb.first + fb.n - 1]
+	ret := path[len(path) - 1]
 	for r in transmute(Reg_Set)u64(ret.imm) {
 		if r in CALLEE_SAVED {
 			return stats
