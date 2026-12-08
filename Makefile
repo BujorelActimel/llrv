@@ -34,9 +34,9 @@ SRC     := $(shell find src -name '*.odin')
 OBJ_SRC := $(wildcard src/obj/*.odin)
 RV_SRC  := $(wildcard src/target/rv64/*.odin)
 COMMON  := $(wildcard tools/common/*.odin)
-TOOLS   := link qemu smoke objtest emittest datatest lltest luatest sqlitetest roundtrip gencases elfbench compilebench insncount insnprof cycles
+TOOLS   := link qemu smoke objtest emittest datatest lltest luatest sqlitetest roundtrip gencases elfbench compilebench insncount insnprof cycles board
 
-.PHONY: all release debug tools test test-unit test-obj test-emit test-data test-ll test-lua test-sqlite test-smoke roundtrip bench-elf bench-compile bench-insns bench-cycles gencases clean
+.PHONY: all release debug tools test test-unit test-obj test-emit test-data test-ll test-lua test-sqlite test-smoke roundtrip bench-elf bench-compile bench-insns bench-cycles bench-board gencases clean
 .SECONDEXPANSION:
 
 all: release
@@ -115,6 +115,10 @@ bench-insns: test-lua test-sqlite $(B)/tools/insncount $(B)/llrv
 # Estimated cycles (llvm-mca, SpacemiT X60 model) of the bench-insns builds.
 bench-cycles: $(B)/tools/cycles
 	$(B)/tools/cycles
+
+# Wall time on a RISC-V board over ssh (BOARD=user@host) of the bench-insns builds.
+bench-board: $(B)/tools/board
+	$(B)/tools/board
 
 gencases: $(B)/tools/gencases
 	$(B)/tools/gencases

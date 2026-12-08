@@ -1,0 +1,224 @@
+package main
+
+// Runtime on a real RISC-V board (CLAUDE.md, section 6), over SSH. Never
+// compiles there: copies the builds left by `LLVM_PREPASS=mem2reg make
+// bench-insns` (build/insncount/: clang -O0/-O1/-O2, llrv, LLVM's backend
+// alone) and the Lua scripts, then runs every benchmark RUNS times per
+// build, interleaved (run 1 of every build, then run 2, ...) so drift in
+// clock speed or temperature hits all builds alike. Wall time per run is
+// taken on the board (date +%s%N around the process); reported: the
+// minimum and the median, and speed relative to clang -O1 =
+// time(-O1) / time(x) from the minima, with the geomean. Outputs are
+// checked against clang -O1's (speedtest1's timings stripped).
+//
+// The binaries are static RV64IMD + musl: they run on any RV64GC Linux.
+// Pinned to one core with taskset when the board has it.
+//
+// Usage: board [benchmark...]   (default: all; run through `make bench-board`)
+// Env:   BOARD (required, ssh destination such as user@host),
+//        BOARD_DIR (default llrv-bench, relative to the remote home),
+//        RUNS (default 5), BOARD_CORE (default 1), SSH (default ssh), SCP (default scp)
+
+import "core:fmt"
+import "core:math"
+import "core:os"
+import "core:slice"
+import "core:strconv"
+import "core:strings"
+
+import "../common"
+
+Build :: struct {
+	name: string,
+	dir:  string, // local directory in build/insncount
+	tag:  string, // remote subdirectory
+}
+
+Bench :: struct {
+	name: string,
+	exe:  string,
+	args: []string, // remote paths
+}
+
+main :: proc() {
+	board := common.env("BOARD", "")
+	if board == "" {
+		common.die("board: set BOARD to the ssh destination, e.g. BOARD=user@host make bench-board")
+	}
+	rdir := common.env("BOARD_DIR", "llrv-bench")
+	runs, ok := strconv.parse_int(common.env("RUNS", "5"))
+	if !ok || runs < 1 {
+		common.die("board: RUNS must be a positive integer")
+	}
+	core := common.env("BOARD_CORE", "1")
+	ssh := common.env("SSH", "ssh")
+	scp := common.env("SCP", "scp")
+
+	base := common.repo("build", "insncount")
+	builds: [dynamic]Build
+	for b in ([]Build{
+		{"clang -O0", "Clang_O0", "o0"}, {"clang -O1", "Clang_O1", "o1"}, {"clang -O2", "Clang_O2", "o2"},
+		{"llrv", "Llrv", "llrv"}, {"LLVM backend", "Llvm_Backend", "be"},
+	}) {
+		d := common.path(base, b.dir)
+		if common.exists_file(common.path(d, "lua")) && common.exists_file(common.path(d, "speedtest1")) {
+			append(&builds, Build{b.name, d, b.tag})
+		}
+	}
+	if len(builds) < 2 || builds[1].name != "clang -O1" {
+		common.die("board: no builds in %s (run `LLVM_PREPASS=mem2reg make bench-insns` first)", base)
+	}
+	benches: [dynamic]Bench
+	scripts: [dynamic]string
+	for s in common.find_files(common.repo("tests", "lua"), ".lua") {
+		if common.stem_of(s) == "smoke" {
+			continue
+		}
+		append(&scripts, s)
+		append(&benches, Bench{common.cat("lua ", common.stem_of(s)), "lua", slice.clone([]string{common.cat("../lua/", common.stem_of(s), ".lua")})})
+	}
+	append(&benches, Bench{"speedtest1", "speedtest1", slice.clone([]string{"--size", "1", "--memdb", "--testset", "main"})})
+	if only := os.args[1:]; len(only) > 0 {
+		k := 0
+		for b in benches {
+			if slice.contains(only, b.name) || slice.contains(only, strings.trim_prefix(b.name, "lua ")) {
+				benches[k] = b
+				k += 1
+			}
+		}
+		resize(&benches, k)
+	}
+
+	// copy
+	remote :: proc(ssh, board, cmd: string) -> string {
+		return common.must(ssh, board, cmd)
+	}
+	mk := strings.builder_make()
+	fmt.sbprintf(&mk, "mkdir -p %s/lua", rdir)
+	for b in builds {
+		fmt.sbprintf(&mk, " %s/%s", rdir, b.tag)
+	}
+	remote(ssh, board, strings.to_string(mk))
+	for b in builds {
+		common.must(scp, "-q", common.path(b.dir, "lua"), common.path(b.dir, "speedtest1"), fmt.tprintf("%s:%s/%s/", board, rdir, b.tag))
+	}
+	cmd: [dynamic]string
+	append(&cmd, scp, "-q")
+	append(&cmd, ..scripts[:])
+	append(&cmd, fmt.tprintf("%s:%s/lua/", board, rdir))
+	common.must(..cmd[:])
+	info := remote(ssh, board, "uname -srm; (grep -m1 -E 'isa|uarch' /proc/cpuinfo; grep -m1 -i 'model name' /proc/cpuinfo) 2>/dev/null; nproc")
+	fmt.printfln("board %s:\n%s", board, strings.trim_space(info))
+	fmt.printfln("wall time on the board, %d interleaved runs per build; ms (min / median); speed relative to clang -O1 from the minima\n", runs)
+
+	fmt.printf("%-16s", "benchmark")
+	for b in builds {
+		fmt.printf(" %20s", b.name)
+	}
+	fmt.println()
+	logs := make([]f64, len(builds))
+	fail := false
+	n := 0
+	for bench in benches {
+		// one ssh session per benchmark: outputs once, then the timed runs
+		sb := strings.builder_make()
+		args := strings.join(bench.args, " ")
+		fmt.sbprintf(&sb, "cd %s && P=''; command -v taskset >/dev/null && P='taskset -c %s'; ", rdir, core)
+		for b in builds {
+			fmt.sbprintf(&sb, "(cd %s && $P ./%s %s > ../out_%s.txt 2>&1; echo \"exit %s $?\"); ", b.tag, bench.exe, args, b.tag, b.tag)
+		}
+		fmt.sbprintf(&sb, "for i in $(seq %d); do ", runs)
+		for b in builds {
+			fmt.sbprintf(&sb, "cd %s; s=$(date +%%s%%N); $P ./%s %s > /dev/null 2>&1; e=$(date +%%s%%N); cd ..; echo \"t %s $((e - s))\"; ", b.tag, bench.exe, args, b.tag)
+		}
+		strings.write_string(&sb, "done; ")
+		for b in builds {
+			fmt.sbprintf(&sb, "echo '=== %s'; cat out_%s.txt; ", b.tag, b.tag)
+		}
+		text := remote(ssh, board, strings.to_string(sb))
+
+		times := make([][dynamic]f64, len(builds))
+		codes := make([]string, len(builds))
+		outs := make([]strings.Builder, len(builds))
+		cur := -1
+		tag_index :: proc(builds: []Build, tag: string) -> int {
+			for b, i in builds {
+				if b.tag == tag {
+					return i
+				}
+			}
+			return -1
+		}
+		for line in strings.split_lines(text) {
+			if strings.has_prefix(line, "=== ") {
+				cur = tag_index(builds[:], line[4:])
+				outs[cur] = strings.builder_make()
+				continue
+			}
+			if cur >= 0 {
+				strings.write_string(&outs[cur], line)
+				strings.write_byte(&outs[cur], '\n')
+				continue
+			}
+			f := strings.fields(line)
+			if len(f) == 3 && f[0] == "t" {
+				if i := tag_index(builds[:], f[1]); i >= 0 {
+					ns, _ := strconv.parse_f64(f[2])
+					append(&times[i], ns / 1e6)
+				}
+			} else if len(f) == 3 && f[0] == "exit" {
+				if i := tag_index(builds[:], f[1]); i >= 0 {
+					codes[i] = f[2]
+				}
+			}
+		}
+		ref := strip_times(strings.to_string(outs[1]))
+		same := true
+		for _, i in builds {
+			if len(times[i]) != runs || codes[i] != codes[1] || strip_times(strings.to_string(outs[i])) != ref {
+				same = false
+			}
+		}
+		if !same {
+			fmt.printfln("%-16s FAIL: outputs or exit codes differ between builds, or runs missing", bench.name)
+			fail = true
+			continue
+		}
+		fmt.printf("%-16s", bench.name)
+		o1 := slice.min(times[1][:])
+		for _, i in builds {
+			slice.sort(times[i][:])
+			lo := times[i][0]
+			med := times[i][len(times[i]) / 2]
+			r := o1 / lo
+			logs[i] += math.ln(r)
+			fmt.printf(" %20s", fmt.tprintf("%.0f/%.0f %.1f%%", lo, med, 100 * r))
+		}
+		fmt.println()
+		n += 1
+	}
+	if n > 0 {
+		fmt.printf("%-16s", "geomean")
+		for _, i in builds {
+			fmt.printf(" %20s", fmt.tprintf("%.1f%%", 100 * math.exp(logs[i] / f64(n))))
+		}
+		fmt.println()
+	}
+	os.exit(1 if fail else 0)
+}
+
+// speedtest1 prints timings; compare without them (as insncount does).
+strip_times :: proc(s: string) -> string {
+	sb := strings.builder_make()
+	for line in strings.split_lines(s) {
+		l := strings.trim_right_space(line)
+		if strings.has_suffix(l, "s") {
+			if i := strings.last_index_byte(l, ' '); i >= 0 {
+				l = strings.trim_right_space(l[:i])
+			}
+		}
+		strings.write_string(&sb, l)
+		strings.write_byte(&sb, '\n')
+	}
+	return strings.to_string(sb)
+}
