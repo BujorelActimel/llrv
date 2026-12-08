@@ -219,3 +219,14 @@ Every entry: date, machine, build, input, command, result.
 
 - Hoisting is a mixed result: mandel +4.1, sieve +1.7, but bintree -0.3, fib -0.9, strings -0.8, speedtest1 -0.7 points. Two earlier variants were worse: all loop constants at function entry (geomean 83.8%; small looping functions such as `classend` paid callee-saved saves per call), and preheader placement where a constant only took a free register (83.8%; in `luaV_execute` none was free, so nothing changed). Cost on sqlite3.ll (SSA input): peephole 6 -> 14 ms, regalloc 65 -> 72 ms. Switch: `-no-hoist`.
 - The allocation checker caught a miscompile during development: in SQLite's `quickscan` (irreducible CFG) the DFS treated an edge into a non-dominating block as a back edge, so a "preheader" did not dominate the loop. Loops whose reverse walk reaches the entry are now rejected. `loop_depths` has the same approximation but only for spill weights.
+
+## 2026-12-08: branch cleanup
+
+| step (SSA input, continued) | geomean | share of LLVM backend | lua fib | mandel | speedtest1 |
+|---|---|---|---|---|---|
+| + `mul` by a power of two as a shift; `slli (srli (slli x, a), b), c` folded to one `srli` when a >= b >= c (zext then scale) | 84.7% | 90.9% | 86.4% | 88.5% | 78.5% |
+| + branch cleanup after frame lowering (`branch.odin`): branches, jumps and jump-table entries threaded through jump-only blocks; `b<cc> next; j far` inverted to `b<!cc> far` | **88.3%** | **94.8%** | 91.3% | 98.8% | 79.3% |
+
+- The jump-only blocks are mostly phi-edge blocks whose moves the allocator coalesced away, so every dispatch in `luaV_execute` paid an extra `j`. mandel: `luaV_execute` is now 96.9% of LLVM's backend (99% of the remaining gap).
+- Static speedtest1: `b<cc> next; j` pairs 1,709 -> 700 (LLVM's backend: 424).
+- Cost on sqlite3.ll: about 1.4 ms (frame phase 2.4 -> 3.7 ms). Switch: `-no-branch`.

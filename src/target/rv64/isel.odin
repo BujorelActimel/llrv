@@ -1350,7 +1350,7 @@ select_int_binary_imm :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst, width: u32) -> 
 	k, ok := const_imm(s, kv)
 	if !ok {
 		#partial switch op {
-		case .Add, .And, .Or, .Xor: // commutative: constant on the left
+		case .Add, .Mul, .And, .Or, .Xor: // commutative: constant on the left
 			k, ok = const_imm(s, x)
 			x = inst.ops[1]
 		}
@@ -1363,6 +1363,10 @@ select_int_binary_imm :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst, width: u32) -> 
 	}
 	if width == 1 || width > 64 {
 		return false
+	}
+	// x * 2^c is x << c (same low bits, so the same wrapped result)
+	if op == .Mul && k > 0 && k & (k - 1) == 0 {
+		op, k = .Shl, i64(bits_of(u64(k)) - 1)
 	}
 	shift := op == .Shl || op == .LShr || op == .AShr
 	if shift {

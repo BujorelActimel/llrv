@@ -18,6 +18,7 @@ package rv64
 //   slli t, x, c; srli d, t, c   x.ze <= 64-c              -> mv d, x
 //       (or x a lw/lh/lb used once, c = 32/48/56           -> lwu/lhu/lbu x; mv d, x)
 //   addiw d, x, 0                x.se <= 32                -> mv d, x
+//   slli d, (srli (slli x, a), b), c   a >= b >= c         -> srli d, (slli x, a), b-c
 //   sb/sh/sw of an extension that keeps the stored low bits -> store its input
 //
 // then deletes pure instructions whose result became unused. The copies
@@ -178,6 +179,25 @@ ext_elim :: proc(f: ^MFunction) -> Ext_Elim_Stats {
 					}
 				}
 			}
+		case .Slli:
+			// slli (srli (slli x, a), b), c with a >= b >= c: the low b bits
+			// of the inner value are zero, so the outer pair is one srli by
+			// b - c (a zero-extension then a scale: slli 32; srli 32 - c)
+			c := inst.imm
+			srl, ok := def_of(&st, inst.rs1, .Srli)
+			if !ok || c <= 0 || srl.imm < c {
+				continue
+			}
+			sll, ok2 := def_of(&st, srl.rs1, .Slli)
+			if !ok2 || sll.imm < srl.imm {
+				continue
+			}
+			if srl.imm == c {
+				to_mv(&inst, srl.rs1)
+			} else {
+				inst.op, inst.rs1, inst.imm = .Srli, srl.rs1, srl.imm - c
+			}
+			stats.rewritten += 1
 		case .Addiw:
 			if inst.imm == 0 && ext_facts(&st, inst.rs1).se <= 32 {
 				to_mv(&inst, inst.rs1)
