@@ -2,7 +2,8 @@ package main
 
 // Estimated cycles on the board's core: the executed blocks of every build
 // (block counts from qemu, tests/qemu/tbprof.c) timed by llvm-mca with
-// LLVM's scheduling model of the SpacemiT X60 (the Orange Pi RV2's core).
+// LLVM's scheduling model of the board's core (default the SiFive U74 of the
+// VisionFive 2).
 //
 //   cycles(build) = sum over executed blocks of executions * cycles(block)
 //
@@ -24,7 +25,7 @@ package main
 // build/insncount/ (clang -O0/-O1/-O2, llrv, LLVM's backend alone).
 //
 // Usage: cycles [benchmark...]   (default: all; run through `make bench-cycles`)
-// Env:   MCA_CPU (default spacemit-x60), MCA_CALL_LATENCY (default 3),
+// Env:   MCA_CPU (default sifive-u74, the VisionFive 2; spacemit-x60 for the BPI-F3), MCA_CALL_LATENCY (default 3),
 //        LLVM_MCA (default llvm-mca)
 
 import "core:fmt"
@@ -66,7 +67,7 @@ Result :: struct {
 }
 
 main :: proc() {
-	cpu := common.env("MCA_CPU", "spacemit-x60")
+	cpu := common.env("MCA_CPU", "sifive-u74")
 	base := common.repo("build", "insncount")
 	all_builds := []Build{
 		{"clang -O0", common.path(base, "Clang_O0")},
