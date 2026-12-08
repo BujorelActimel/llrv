@@ -1427,6 +1427,9 @@ select_int_binary_imm :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst, width: u32) -> 
 	if op == .Mul && k > 0 && k & (k - 1) == 0 {
 		op, k = .Shl, i64(bits_of(u64(k)) - 1)
 	}
+	if !s.cg.no_const_divmul && select_const_divmul(s, ii, inst, op, x, k, width) {
+		return true
+	}
 	shift := op == .Shl || op == .LShr || op == .AShr
 	if shift {
 		if k < 0 || k >= i64(width) {
@@ -1510,6 +1513,141 @@ select_int_binary_imm :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst, width: u32) -> 
 	}
 	push(s.mf, mk_i(iop, d, a, k))
 	return true
+}
+
+// Division and remainder by a power of two, multiplication by
+// (2^a +- 1) * 2^b: shifts and adds instead of div / rem (about 20 cycles on
+// in-order cores such as the U74 or X60, in LLVM's scheduling models) and
+// mul (about 6), as LLVM does. All on the 64-bit value representation
+// (i8 / i16 / i32 sign-extended), where the arithmetic is exact.
+//   udiv x, 2^c   srliw (i32) / srli (i64) / slli + srli (i8, i16)
+//   urem x, 2^c   andi, or slli + srli: the low c bits
+//   sdiv x, 2^c   (x + bias) >> c, bias = 2^c - 1 if x < 0 else 0
+//                 (srai 63, srli 64-c); `exact`: srai alone
+//   srem x, 2^c   x - ((x + bias) & -2^c)
+@(private)
+select_const_divmul :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst, op: ir.Opcode, xv: ir.Value, k: i64, width: u32) -> bool {
+	if width != 8 && width != 16 && width != 32 && width != 64 {
+		return false
+	}
+	mf := s.mf
+	d := s.vreg_of[ii]
+	sh := u32(64 - width)
+	#partial switch op {
+	case .Mul:
+		if k <= 0 || !mul_decomposes(u64(k)) {
+			return false
+		}
+		r := mul_shift_add(s, use(s, xv), u64(k))
+		if width < 64 {
+			r = sign_extend(s, r, width)
+		}
+		push(mf, mk_mv(d, r))
+		return true
+	case .UDiv, .URem:
+		ku := u64(k) if width == 64 else u64(k) & ((u64(1) << width) - 1)
+		if ku == 0 || ku & (ku - 1) != 0 {
+			return false
+		}
+		c := u32(bits_of(ku) - 1)
+		x := use(s, xv)
+		if op == .URem {
+			if c == 0 {
+				push(mf, mk_mv(d, ZERO))
+			} else if c <= 11 {
+				push(mf, mk_i(.Andi, d, x, i64(ku - 1)))
+			} else {
+				t := new_vreg(mf, .Int)
+				push(mf, mk_i(.Slli, t, x, i64(64 - c)))
+				push(mf, mk_i(.Srli, d, t, i64(64 - c)))
+			}
+			return true
+		}
+		if c == 0 {
+			push(mf, mk_mv(d, x))
+			return true
+		}
+		switch width {
+		case 64:
+			push(mf, mk_i(.Srli, d, x, i64(c)))
+		case 32:
+			push(mf, mk_i(.Srliw, d, x, i64(c)))
+		case:
+			t := new_vreg(mf, .Int)
+			push(mf, mk_i(.Slli, t, x, i64(sh)))
+			push(mf, mk_i(.Srli, d, t, i64(sh + c)))
+		}
+		return true
+	case .SDiv, .SRem:
+		ks := i64(u64(k) << sh) >> sh // the constant as a signed width-bit value
+		if ks <= 0 || ks & (ks - 1) != 0 {
+			return false
+		}
+		c := u32(bits_of(u64(ks)) - 1)
+		x := use(s, xv)
+		if c == 0 {
+			push(mf, mk_mv(d, x if op == .SDiv else ZERO))
+			return true
+		}
+		if op == .SDiv && .Exact in inst.flags {
+			push(mf, mk_i(.Srai, d, x, i64(c)))
+			return true
+		}
+		bias := new_vreg(mf, .Int)
+		if c == 1 {
+			push(mf, mk_i(.Srli, bias, x, 63))
+		} else {
+			t := new_vreg(mf, .Int)
+			push(mf, mk_i(.Srai, t, x, 63))
+			push(mf, mk_i(.Srli, bias, t, i64(64 - c)))
+		}
+		y := new_vreg(mf, .Int)
+		push(mf, mk_r(.Add, y, x, bias))
+		if op == .SDiv {
+			push(mf, mk_i(.Srai, d, y, i64(c)))
+			return true
+		}
+		m := new_vreg(mf, .Int)
+		if c <= 11 {
+			push(mf, mk_i(.Andi, m, y, -(i64(1) << c)))
+		} else {
+			t := new_vreg(mf, .Int)
+			push(mf, mk_li(t, -(i64(1) << c)))
+			push(mf, mk_r(.And, m, y, t))
+		}
+		push(mf, mk_r(.Sub, d, x, m))
+		return true
+	}
+	return false
+}
+
+// k = (2^a + 1) * 2^b or (2^a - 1) * 2^b, a >= 1 (a >= 2 for the minus form)?
+@(private)
+mul_decomposes :: proc(k: u64) -> bool {
+	if k == 0 {
+		return false
+	}
+	m := k >> u64(ctz(k))
+	return m > 1 && ((m - 1) & (m - 2) == 0 || (m + 1) & m == 0)
+}
+
+// r * k for a k that mul_decomposes: slli, add / sub, slli (64-bit).
+@(private)
+mul_shift_add :: proc(s: ^Isel, r: Reg, k: u64) -> Reg {
+	b := u64(ctz(k))
+	m := k >> b
+	plus := (m - 1) & (m - 2) == 0
+	a := i64(bits_of(m - 1 if plus else m + 1) - 1)
+	t := new_vreg(s.mf, .Int)
+	push(s.mf, mk_i(.Slli, t, r, a))
+	u := new_vreg(s.mf, .Int)
+	push(s.mf, mk_r(.Add if plus else .Sub, u, t, r))
+	if b == 0 {
+		return u
+	}
+	d := new_vreg(s.mf, .Int)
+	push(s.mf, mk_i(.Slli, d, u, i64(b)))
+	return d
 }
 
 // icmp against a small constant: slti / sltiu, or xori + seqz / snez.
@@ -1884,6 +2022,8 @@ mul_const :: proc(s: ^Isel, r: Reg, k: u64) -> Reg {
 			sh += 1
 		}
 		push(s.mf, mk_i(.Slli, d, r, i64(sh)))
+	} else if !s.cg.no_const_divmul && mul_decomposes(k) {
+		return mul_shift_add(s, r, k)
 	} else {
 		t := new_vreg(s.mf, .Int)
 		push(s.mf, mk_li(t, i64(k)))

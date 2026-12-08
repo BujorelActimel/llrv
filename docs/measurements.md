@@ -348,3 +348,17 @@ llrv and LLVM's backend do not inline, so they are smaller than -O1 on SQLite; l
 - clang -O2 over -O1: +5.2% in instructions, +4.4% in estimated cycles; so -O1 is a sensible baseline, and the -O2 column bounds what a better middle-end could still give.
 - The middle-end (LLVM's full -O1 IR pipeline against its backend alone) is worth about 9 points in cycles (91.3% -> 100%) against 7 in instructions; inlining is part of it (llvm-mca's default 100-cycle calls made that look like 25 points).
 - Caveat on all of section 2: a scheduling model of a core LLVM itself describes as approximate, no memory hierarchy, no branch penalties. It ranks the builds the same way under every setting tried, which is what it is used for here; absolute IPC values are not predictions.
+
+## 2026-12-08: board is a VisionFive 2 (U74); U74 estimate; division and multiplication by constants
+
+- Correction: the thesis board is a StarFive VisionFive 2 (JH7110, SiFive U74, in-order dual-issue), arriving Dec 17-23, not an Orange Pi RV2. The X60 estimate above describes a different core; `MCA_CPU=sifive-u74 make bench-cycles` matches the board. A Banana Pi BPI-F3 (SpacemiT K1, X60) is requested at Cloud-V (shared container, reference numbers only).
+- The Lua benchmark scripts take an optional size argument now (`tools/board` uses larger sizes); the extra `tonumber(arg ...)` changes every build's counts by about 0.1%.
+- Prediction for the U74, recorded before any U74 measurement (llrv at `ae672b9`, call latency 3), speed relative to clang -O1, overlapped / isolated geomean: clang -O0 39.5 / 48.1%, -O2 102.6 / 107.4%, llrv 77.7 / 85.3%, LLVM backend 89.0 / 90.9%. llrv per benchmark (overlapped): bintree 73.6, fib 59.4, mandel 99.6, sieve 82.5, strings 84.3, speedtest1 72.6%.
+- New in isel (`select_const_divmul`, switch `-no-const-divmul`): udiv / urem / sdiv / srem by powers of two as shifts (`sdiv exact` as one `srai`; sdiv with the sign bias `srai 63; srli 64-c; add; srai c`), multiplication by (2^a +- 1) * 2^b as `slli; add/sub; slli`, also for GEP scales (struct sizes such as 24 or 40). New micro test `tests/ll/divconst.ll`: edge values at 32 and 64 bits, signed and unsigned.
+
+| (mem2reg input) | insns geomean | X60 cycles | U74 cycles | U74 fib | U74 bintree | U74 speedtest1 |
+|---|---|---|---|---|---|---|
+| before | 91.8% | 81.4% | 77.7% | 59.4% | 73.6% | 72.6% |
+| + division / multiplication by constants | 91.7% | **83.5%** | **85.7%** | 86.5% | 84.5% | 74.3% |
+
+- As expected, the instruction proxy loses slightly (a shift sequence is more instructions than one `div`) while both cycle estimates gain; the U74 model's `div` is slower than the X60's, hence the larger U74 effect. Division by other constants (multiply-high) is not done yet.
