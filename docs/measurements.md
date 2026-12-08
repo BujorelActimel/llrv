@@ -362,3 +362,7 @@ llrv and LLVM's backend do not inline, so they are smaller than -O1 on SQLite; l
 | + division / multiplication by constants | 91.7% | **83.5%** | **85.7%** | 86.5% | 84.5% | 74.3% |
 
 - As expected, the instruction proxy loses slightly (a shift sequence is more instructions than one `div`) while both cycle estimates gain; the U74 model's `div` is slower than the X60's, hence the larger U74 effect. Division by other constants (multiply-high) is not done yet.
+| + division by any other constant with multiply-high (Granlund-Montgomery magic numbers: `mulhu` / `mulh`, shift, sign fix; 32-bit values through the 64-bit high multiply on x << 32; the 64-bit unsigned add-and-shift fallback), negative divisors, `sdiv exact` by 2^c * odd as `srai c` plus a multiply by the odd factor's inverse mod 2^64 | 91.7% | 83.5% | **85.9%** | 86.3% | 84.5% | 75.8% |
+
+- Model latencies (dependent chain): U74 `div` 66 cycles, `mulhu` 3; X60 `div` 20, `mulhu` 6. So the multiply-high form helps on the U74 (speedtest1 +1.5: `sqlite3Int64ToText` divides by 10 per digit) and changes nothing measurable on the X60. `tests/ll/divconst.ll` now also covers divisors from 3 to the maximum at both widths, negative divisors and 256 pseudo-random inputs; no `div` or `rem` is left in it.
+- Speedtest1, U74 cycles, per function against LLVM's backend (before this step): `sqlite3VdbeExec` 31% of the gap (CPI 1.02 against 0.87), `sqlite3Int64ToText` 6.7% (CPI 7.98 against 0.72), `btreeHeapPull` 4.4%, `patternCompare` 3.8%, `sqlite3FpDecode` 3.1%.

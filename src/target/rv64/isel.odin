@@ -1525,6 +1525,8 @@ select_int_binary_imm :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst, width: u32) -> 
 //   sdiv x, 2^c   (x + bias) >> c, bias = 2^c - 1 if x < 0 else 0
 //                 (srai 63, srli 64-c); `exact`: srai alone
 //   srem x, 2^c   x - ((x + bias) & -2^c)
+//   other divisors: multiply-high (udiv_magic, sdiv_magic); `sdiv exact`
+//                 by 2^c * odd: srai c, then mul by odd's inverse mod 2^64
 @(private)
 select_const_divmul :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst, op: ir.Opcode, xv: ir.Value, k: i64, width: u32) -> bool {
 	if width != 8 && width != 16 && width != 32 && width != 64 {
@@ -1546,11 +1548,25 @@ select_const_divmul :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst, op: ir.Opcode, xv
 		return true
 	case .UDiv, .URem:
 		ku := u64(k) if width == 64 else u64(k) & ((u64(1) << width) - 1)
-		if ku == 0 || ku & (ku - 1) != 0 {
+		if ku == 0 {
 			return false
 		}
-		c := u32(bits_of(ku) - 1)
 		x := use(s, xv)
+		if ku & (ku - 1) != 0 {
+			// any other divisor: multiply-high (32 and 64 bits)
+			if width != 32 && width != 64 {
+				return false
+			}
+			q := udiv_magic(s, x, ku, width)
+			if op == .UDiv {
+				push(mf, mk_mv(d, q))
+			} else {
+				// x - q * d; for i32 the low 32 bits, sign-extended (subw)
+				push(mf, mk_r(.Subw if width == 32 else .Sub, d, x, mul_const(s, q, ku)))
+			}
+			return true
+		}
+		c := u32(bits_of(ku) - 1)
 		if op == .URem {
 			if c == 0 {
 				push(mf, mk_mv(d, ZERO))
@@ -1580,17 +1596,67 @@ select_const_divmul :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst, op: ir.Opcode, xv
 		return true
 	case .SDiv, .SRem:
 		ks := i64(u64(k) << sh) >> sh // the constant as a signed width-bit value
-		if ks <= 0 || ks & (ks - 1) != 0 {
-			return false
+		if ks == 0 || ks == min(i64) >> sh {
+			return false // division by zero; the minimum has no positive magnitude
 		}
-		c := u32(bits_of(u64(ks)) - 1)
+		neg := ks < 0
+		a := u64(-ks if neg else ks)
 		x := use(s, xv)
+		// srem by -a is srem by a; sdiv by -a is -(sdiv by a)
+		finish :: proc(s: ^Isel, d, q: Reg, neg: bool) {
+			if neg {
+				push(s.mf, mk_r(.Sub, d, ZERO, q))
+			} else {
+				push(s.mf, mk_mv(d, q))
+			}
+		}
+		if a & (a - 1) != 0 && op == .SDiv && .Exact in inst.flags {
+			// exact: (x >> c) times the inverse of the odd part modulo 2^64
+			// (the quotient times odd is x >> c exactly, so the wrapped
+			// product is the quotient itself, for any width)
+			c := u64(ctz(a))
+			odd := a >> c
+			inv := odd // Newton: correct bits double each step (3 -> 96)
+			for _ in 0 ..< 5 {
+				inv *= 2 - odd * inv
+			}
+			t := x
+			if c > 0 {
+				t = new_vreg(mf, .Int)
+				push(mf, mk_i(.Srai, t, x, i64(c)))
+			}
+			mr := new_vreg(mf, .Int)
+			push(mf, mk_li(mr, i64(inv)))
+			q := new_vreg(mf, .Int)
+			push(mf, mk_r(.Mul, q, t, mr))
+			finish(s, d, q, neg)
+			return true
+		}
+		if a & (a - 1) != 0 {
+			if width != 32 && width != 64 {
+				return false
+			}
+			q := sdiv_magic(s, x, a, width)
+			if op == .SDiv {
+				finish(s, d, q, neg)
+			} else {
+				push(mf, mk_r(.Sub, d, x, mul_const(s, q, a)))
+			}
+			return true
+		}
+		c := u32(bits_of(a) - 1)
 		if c == 0 {
-			push(mf, mk_mv(d, x if op == .SDiv else ZERO))
+			if op == .SDiv {
+				finish(s, d, x, neg)
+			} else {
+				push(mf, mk_mv(d, ZERO))
+			}
 			return true
 		}
 		if op == .SDiv && .Exact in inst.flags {
-			push(mf, mk_i(.Srai, d, x, i64(c)))
+			q := new_vreg(mf, .Int)
+			push(mf, mk_i(.Srai, q, x, i64(c)))
+			finish(s, d, q, neg)
 			return true
 		}
 		bias := new_vreg(mf, .Int)
@@ -1604,7 +1670,9 @@ select_const_divmul :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst, op: ir.Opcode, xv
 		y := new_vreg(mf, .Int)
 		push(mf, mk_r(.Add, y, x, bias))
 		if op == .SDiv {
-			push(mf, mk_i(.Srai, d, y, i64(c)))
+			q := new_vreg(mf, .Int)
+			push(mf, mk_i(.Srai, q, y, i64(c)))
+			finish(s, d, q, neg)
 			return true
 		}
 		m := new_vreg(mf, .Int)
@@ -1621,6 +1689,110 @@ select_const_divmul :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst, op: ir.Opcode, xv
 	return false
 }
 
+// Division by a constant d (not a power of two) with a multiply-high:
+// q = floor(x * m / 2^p) for a magic m (Granlund and Montgomery, "Division
+// by Invariant Integers using Multiplication", PLDI 1994; Hacker's Delight,
+// chapter 10; LLVM does the same). Unsigned, N-bit x: m = ceil(2^p / d)
+// with m * d - 2^p <= 2^(p - N). Signed: m = floor(2^p / d) + 1 with
+// m * d - 2^p <= 2^(p - N + 1), and 1 added for negative x. 32-bit values
+// use the 64-bit high multiply on x << 32, so m may have 33 bits.
+
+// x / d for unsigned x of `width` bits (32: the low half of the register).
+@(private)
+udiv_magic :: proc(s: ^Isel, x: Reg, d: u64, width: u32) -> Reg {
+	mf := s.mf
+	n := u32(width)
+	base := u32(64) if width == 64 else u32(32) // mulhu yields x * m / 2^base
+	last := u32(64) if width == 32 else u32(127)
+	for p := n; p <= last; p += 1 {
+		pow := u128(1) << p
+		m := (pow + u128(d) - 1) / u128(d)
+		if m >= u128(1) << 64 {
+			break
+		}
+		if m * u128(d) - pow > u128(1) << (p - n) {
+			continue
+		}
+		src := x
+		if width == 32 {
+			src = new_vreg(mf, .Int)
+			push(mf, mk_i(.Slli, src, x, 32)) // x * 2^32: mulhu gives x * m / 2^32
+		}
+		mr := new_vreg(mf, .Int)
+		push(mf, mk_li(mr, i64(u64(m))))
+		h := new_vreg(mf, .Int)
+		push(mf, mk_r(.Mulhu, h, src, mr))
+		if p == base {
+			return h
+		}
+		q := new_vreg(mf, .Int)
+		push(mf, mk_i(.Srli, q, h, i64(p - base)))
+		return q
+	}
+	// 64 bits, no magic below 2^64: m' = floor(2^64 (2^l - d) / d) + 1,
+	// q = (t + ((x - t) >> 1)) >> (l - 1), t = mulhu(x, m'), l = ceil(log2 d)
+	assert(width == 64)
+	l := u32(bits_of(d - 1))
+	m := (u128(1) << 64) * ((u128(1) << l) - u128(d)) / u128(d) + 1
+	mr := new_vreg(mf, .Int)
+	push(mf, mk_li(mr, i64(u64(m))))
+	t := new_vreg(mf, .Int)
+	push(mf, mk_r(.Mulhu, t, x, mr))
+	u := new_vreg(mf, .Int)
+	push(mf, mk_r(.Sub, u, x, t))
+	v := new_vreg(mf, .Int)
+	push(mf, mk_i(.Srli, v, u, 1))
+	w := new_vreg(mf, .Int)
+	push(mf, mk_r(.Add, w, v, t))
+	q := new_vreg(mf, .Int)
+	push(mf, mk_i(.Srli, q, w, i64(l - 1)))
+	return q
+}
+
+// x / a, truncated, for signed x of `width` bits (sign-extended) and a > 0.
+@(private)
+sdiv_magic :: proc(s: ^Isel, x: Reg, a: u64, width: u32) -> Reg {
+	mf := s.mf
+	n := u32(width)
+	for p := u32(64) if width == 64 else u32(32); p < 128; p += 1 {
+		pow := u128(1) << p
+		m := pow / u128(a) + 1
+		if m >= u128(1) << 64 {
+			break
+		}
+		if m * u128(a) - pow > u128(1) << (p - n + 1) {
+			continue
+		}
+		src := x
+		if width == 32 {
+			src = new_vreg(mf, .Int)
+			push(mf, mk_i(.Slli, src, x, 32))
+		}
+		mr := new_vreg(mf, .Int)
+		push(mf, mk_li(mr, i64(u64(m))))
+		h := new_vreg(mf, .Int)
+		push(mf, mk_r(.Mulh, h, src, mr))
+		if m >= u128(1) << 63 {
+			// m read as negative by mulh: floor(src * (m - 2^64) / 2^64) + src
+			h2 := new_vreg(mf, .Int)
+			push(mf, mk_r(.Add, h2, h, src))
+			h = h2
+		}
+		base := u32(64) if width == 64 else u32(32)
+		if p > base {
+			h2 := new_vreg(mf, .Int)
+			push(mf, mk_i(.Srai, h2, h, i64(p - base)))
+			h = h2
+		}
+		sign := new_vreg(mf, .Int)
+		push(mf, mk_i(.Srli, sign, x, 63))
+		q := new_vreg(mf, .Int)
+		push(mf, mk_r(.Add, q, h, sign))
+		return q
+	}
+	unreachable()
+}
+
 // k = (2^a + 1) * 2^b or (2^a - 1) * 2^b, a >= 1 (a >= 2 for the minus form)?
 @(private)
 mul_decomposes :: proc(k: u64) -> bool {
@@ -1628,7 +1800,8 @@ mul_decomposes :: proc(k: u64) -> bool {
 		return false
 	}
 	m := k >> u64(ctz(k))
-	return m > 1 && ((m - 1) & (m - 2) == 0 || (m + 1) & m == 0)
+	// m = 2^64 - 1 would need a shift by 64 (m + 1 wraps to 0)
+	return m > 1 && ((m - 1) & (m - 2) == 0 || (m != max(u64) && (m + 1) & m == 0))
 }
 
 // r * k for a k that mul_decomposes: slli, add / sub, slli (64-bit).
