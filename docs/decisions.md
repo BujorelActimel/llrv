@@ -127,3 +127,17 @@ Older entries in this file and in `measurements.md` name the scripts that were c
 ## 2026-12-07: parameter alignment in the IR
 
 - `align N` on call and function parameters is now kept, as one-hot `Param_Attrs` bits capped at 16 (`ir.param_align`), and printed back. Needed to expand `llvm.memcpy`/`memmove`/`memset` inline with the right access width (no fast unaligned access is assumed). Alignments above 16 print as `align 16`, weaker but valid.
+
+## 2026-12-15: mem2reg algorithm: Braun et al. (on-the-fly SSA construction)
+
+**Decision.** mem2reg follows Braun, Buchwald, Hack, Leissa, Mallon, Zwinkau, "Simple and Efficient Construction of Static Single Assignment Form" (CC 2013): per block, a map from promoted alloca to its current value; a read with no local definition looks it up recursively in the predecessors, placing a phi at join points; blocks are sealed once all predecessors are filled; trivial phis (all operands the same value or the phi itself) are removed as they appear.
+
+**Why.**
+- Faster in principle: one pass over the blocks, with no dominator tree, no dominance frontiers and no liveness. The classic alternative (Cytron et al., 1991, the basis of LLVM's mem2reg, which adds pruning by liveness and its own fast phi placement) needs all three. The paper reports construction time on par with LLVM's tuned mem2reg (check the exact figure before citing it in the thesis). In a release build with only mem2reg enabled, nothing else needs the dominator tree; in fuller pipelines the tree is built anyway for later passes, so the saving shrinks.
+- Same code quality expected: the result is pruned (phis only where a value is read) and, with trivial-phi removal, minimal on reducible CFGs. On irreducible CFGs it may keep redundant phis (the paper's SCC-based removal fixes that); C from clang without `goto` into loops gives reducible CFGs.
+
+**Rejected.** Cytron et al. with dominance frontiers: the textbook algorithm and closest to LLVM's, but it needs the extra analyses for no expected gain in output.
+
+**Check (condition of the decision).** Once it exists, compare against `LLVM_PREPASS=mem2reg`: phi count per function, and `make bench-insns` / `make bench-cycles`. If the proxy drops by more than about 1 point of -O1, revisit. Also time it on sqlite3.ll against `opt -passes=mem2reg`.
+
+**Consequence.** Dominance frontiers are not implemented. The dominator tree is still built, for the verifier's dominance check and for later passes (CSE, LICM).

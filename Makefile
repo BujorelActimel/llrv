@@ -76,6 +76,7 @@ test-unit:
 	$(ODIN) test tests/unit/encoder -out:$(B)/encoder_test $(FLAGS)
 	$(ODIN) test tests/unit/mir -out:$(B)/mir_test $(FLAGS)
 	$(ODIN) test tests/unit/passes -out:$(B)/passes_test $(FLAGS)
+	$(ODIN) test tests/unit/ir -out:$(B)/ir_test $(FLAGS)
 
 test-obj: $(B)/tools/objtest $(B)/obj/hello_gen
 	$(B)/tools/objtest
