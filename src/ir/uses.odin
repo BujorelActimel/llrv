@@ -41,3 +41,107 @@ inst_operands :: proc(f: ^Function, inst: ^Inst) -> (inline: []Value, extra: []V
 	}
 	return nil, nil
 }
+
+// Number of uses of every instruction result, indexed by instruction id.
+// Counts each operand slot, so `add %x, %x` uses %x twice; a phi that uses
+// itself counts as a use. Only instructions in the layout are scanned:
+// removed instructions use nothing. One linear scan; recompute after edits.
+use_counts :: proc(f: ^Function, allocator := context.allocator) -> []u32 {
+	counts := make([]u32, len(f.insts), allocator)
+	for bi := f.first_block; bi != NO_INDEX; bi = f.blocks[bi].next {
+		for ii := f.blocks[bi].first; ii != NO_INDEX; ii = f.nodes[ii].next {
+			a, b := inst_operands(f, &f.insts[ii])
+			for v in a {
+				if value_tag(v) == .Inst { counts[value_index(v)] += 1 }
+			}
+			for v in b {
+				if value_tag(v) == .Inst { counts[value_index(v)] += 1 }
+			}
+		}
+	}
+	return counts
+}
+
+// Replaces every use of old with new in f and returns the number of operand
+// slots changed. One linear scan over the function: fine for a few
+// replacements, quadratic for many. A pass that replaces values in bulk
+// records them in a Replacements table and calls apply_replacements once.
+replace_all_uses :: proc(f: ^Function, old, new: Value) -> int {
+	n := 0
+	for bi := f.first_block; bi != NO_INDEX; bi = f.blocks[bi].next {
+		for ii := f.blocks[bi].first; ii != NO_INDEX; ii = f.nodes[ii].next {
+			a, b := inst_operands(f, &f.insts[ii])
+			for &v in a {
+				if v == old { v = new; n += 1 }
+			}
+			for &v in b {
+				if v == old { v = new; n += 1 }
+			}
+		}
+	}
+	return n
+}
+
+// Deferred replacement of instruction results: table[i] is the value that
+// replaces instruction i, or NONE. Entries may chain (a -> b -> c); uses of
+// a end up as c. Used by passes that replace many values (mem2reg's
+// trivial-phi removal, CSE), so all uses are rewritten in one scan.
+Replacements :: struct {
+	table: []Value,
+}
+
+make_replacements :: proc(f: ^Function, allocator := context.allocator) -> Replacements {
+	table := make([]Value, len(f.insts), allocator)
+	for &v in table { v = NONE }
+	return Replacements{table}
+}
+
+// Records that every use of instruction i becomes v. v may itself be
+// replaced later; a chain that leads back to i is a bug in the caller.
+// Removing i from the layout stays the caller's job.
+set_replacement :: proc(r: ^Replacements, i: u32, v: Value) {
+	assert(v != make_value(.Inst, i), "instruction replaced by itself")
+	r.table[i] = v
+}
+
+// The value v stands for after all recorded replacements. Shortens the
+// chain it walks, so repeated lookups stay cheap.
+resolve_replacement :: proc(r: ^Replacements, v: Value) -> Value {
+	x := v
+	steps := 0
+	for value_tag(x) == .Inst && int(value_index(x)) < len(r.table) && r.table[value_index(x)] != NONE {
+		x = r.table[value_index(x)]
+		steps += 1
+		assert(steps <= len(r.table), "cycle in replacements")
+	}
+	// point every entry on the walked chain straight at the end
+	y := v
+	for value_tag(y) == .Inst && int(value_index(y)) < len(r.table) && r.table[value_index(y)] != NONE {
+		next := r.table[value_index(y)]
+		r.table[value_index(y)] = x
+		y = next
+	}
+	return x
+}
+
+// Rewrites every operand in f through r, in one scan. Returns the number of
+// operand slots changed. Instructions created after make_replacements have
+// ids past the table and are never replaced, but their operands are
+// rewritten like any other.
+apply_replacements :: proc(f: ^Function, r: ^Replacements) -> int {
+	n := 0
+	for bi := f.first_block; bi != NO_INDEX; bi = f.blocks[bi].next {
+		for ii := f.blocks[bi].first; ii != NO_INDEX; ii = f.nodes[ii].next {
+			a, b := inst_operands(f, &f.insts[ii])
+			for &v in a {
+				w := resolve_replacement(r, v)
+				if w != v { v = w; n += 1 }
+			}
+			for &v in b {
+				w := resolve_replacement(r, v)
+				if w != v { v = w; n += 1 }
+			}
+		}
+	}
+	return n
+}
