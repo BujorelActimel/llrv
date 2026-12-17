@@ -161,3 +161,9 @@ Older entries in this file and in `measurements.md` name the scripts that were c
 **Coverage.** All 186 `llvm.expect` calls in the corpus become hints; most are Lua's `l_likely`/`l_unlikely` (SQLite's `likely()` is a no-op in this configuration).
 
 **Limits.** Only the direct `icmp eq/ne` shape; other uses of an expected value give no hint. The printer does not print hints (no `!prof` metadata), so `--emit-ll` output and the `opt`/`llc` round trip lose them; `--keep-hints` keeps the calls instead and records no hints. Passes that rewrite or copy a conditional branch must keep the hint (swap it when they swap the targets).
+
+## 2026-12-18: copy propagation stays on until measured on the U74
+
+**Decision.** `copyprop.odin` stays enabled by default although the Megrez (P550, out-of-order) shows no benefit (`docs/measurements.md`, 2026-12-18: geomean median 91.5% with it, 91.9% without, overlapping ranges). It removes 0.2 points of executed instructions, which should matter more on the in-order U74 of the VisionFive 2.
+
+**Revisit** with the first placement-sampled U74 run (`BOARD_SEEDS`, `LLRV_FLAGS=-no-copyprop` for the comparison): if it shows no benefit there either, turn it off by default (CLAUDE.md, 4.3: no pass in a preset without a measured benefit) and report it as a negative result.
