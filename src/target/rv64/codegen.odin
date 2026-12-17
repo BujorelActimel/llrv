@@ -62,6 +62,7 @@ Codegen_Options :: struct {
 	no_shrink:   bool, // skip shrink-wrapping of early exits (shrink.odin)
 	no_tail_dup: bool, // branch cleanup without tail duplication
 	no_sched:    bool, // skip instruction scheduling (sched.odin)
+	no_copyprop: bool, // skip copy propagation after allocation (copyprop.odin)
 	no_thread:   bool, // isel: no jumps past switches on constant phis
 	no_const_divmul: bool, // isel: keep div / rem / mul by constants
 }
@@ -76,6 +77,7 @@ Codegen_Result :: struct {
 	branch: Branch_Stats,
 	shrink: Shrink_Stats,
 	sched:  Sched_Stats,
+	copyprop: Copyprop_Stats,
 }
 
 // Reports unsupported input and stops. Code generation never skips
@@ -150,6 +152,9 @@ compile_module :: proc(m: ^ir.Module, opts: Codegen_Options = {}) -> Codegen_Res
 			res.ra.intervals += st.intervals
 			res.ra.spilled += st.spilled
 			res.ra.moves_removed += st.moves_removed
+		}
+		if !opts.no_copyprop {
+			res.copyprop.removed += copy_propagate(mf).removed
 		}
 		lap(&res, .Regalloc, &t)
 		lower_frame(mf)
