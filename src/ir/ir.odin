@@ -492,6 +492,70 @@ append_inst :: proc(f: ^Function, b: u32, inst: Inst) -> u32 {
 	return i
 }
 
+// An instruction with no operands set. Unused operand slots must be NONE:
+// inst_operands and the printer rely on it (a Gep with one index, a Ret
+// without a value).
+make_inst :: proc(op: Opcode, type: Type_Id) -> Inst {
+	return Inst{op = op, type = type, ops = {NONE, NONE, NONE}}
+}
+
+// Adds inst to f.insts and links it into block b between prev and next
+// (either may be NO_INDEX). Returns its id.
+@(private)
+link_inst :: proc(f: ^Function, b, prev, next: u32, inst: Inst) -> u32 {
+	i := u32(len(f.insts))
+	append(&f.insts, inst)
+	append(&f.nodes, Inst_Node{prev = prev, next = next, block = b})
+	blk := &f.blocks[b]
+	if prev == NO_INDEX { blk.first = i } else { f.nodes[prev].next = i }
+	if next == NO_INDEX { blk.last = i } else { f.nodes[next].prev = i }
+	return i
+}
+
+// Inserts inst right before instruction at, in the same block.
+insert_before :: proc(f: ^Function, at: u32, inst: Inst) -> u32 {
+	n := f.nodes[at]
+	assert(n.block != NO_INDEX, "insert next to a removed instruction")
+	return link_inst(f, n.block, n.prev, at, inst)
+}
+
+// Inserts inst right after instruction at, in the same block.
+insert_after :: proc(f: ^Function, at: u32, inst: Inst) -> u32 {
+	n := f.nodes[at]
+	assert(n.block != NO_INDEX, "insert next to a removed instruction")
+	return link_inst(f, n.block, at, n.next, inst)
+}
+
+// Inserts inst as the first instruction of block b (also when b is empty).
+insert_at_start :: proc(f: ^Function, b: u32, inst: Inst) -> u32 {
+	return link_inst(f, b, NO_INDEX, f.blocks[b].first, inst)
+}
+
+// Creates a phi of type t with n incoming slots, all NONE, as the first
+// instruction of block b, and returns its id. Fill the slots with
+// set_phi_incoming; the verifier rejects a phi with an unfilled slot. Phis
+// must stay at the top of their block: inserting at the start keeps them
+// there.
+new_phi :: proc(f: ^Function, b: u32, t: Type_Id, n: u32) -> u32 {
+	start := u32(len(f.extra))
+	for _ in 0 ..< 2 * n {
+		append(&f.extra, NONE)
+	}
+	inst := make_inst(.Phi, t)
+	inst.ops[0] = Value(start)
+	inst.ops[1] = Value(n)
+	return insert_at_start(f, b, inst)
+}
+
+// Sets incoming slot k of phi instruction i to (value, block).
+set_phi_incoming :: proc(f: ^Function, i: u32, k: u32, value: Value, block: u32) {
+	inst := &f.insts[i]
+	assert(inst.op == .Phi && k < phi_count(inst))
+	s := u32(inst.ops[0]) + 2 * k
+	f.extra[s] = value
+	f.extra[s + 1] = make_value(.Block, block)
+}
+
 // Unlinks instruction i from its block. Its id stays valid but unused.
 remove_inst :: proc(f: ^Function, i: u32) {
 	n := f.nodes[i]
