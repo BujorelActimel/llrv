@@ -383,3 +383,34 @@ Configuration: llrv release build at the dominance-check commit vs the commit be
 | after, LLVM-mem2reg input (`build/m2r/sqlite3.ll`) | 12.5 ms (3.9 before) |
 
 The verifier is on by default only in debug builds, and off in timing runs. With `-verify-each` it runs after every pass, so a long pipeline in a debug build pays this per pass. All 36 corpus files and their LLVM-mem2reg versions pass the new checks; `make test` and `make test-ll test-lua test-sqlite LLVM_PREPASS=mem2reg` pass.
+
+## 2026-12-17: P550 prediction, recorded before the first Megrez run
+
+Cloud-V assigned a Milk-V Megrez (ESWIN EIC7700X, SiFive P550, out-of-order) instead of the requested Banana Pi BPI-F3; it replaces the planned Milk-V Pioneer as the out-of-order reference (shared and virtualized: reference numbers only). Before running anything on it: `LLVM_PREPASS=mem2reg make bench-insns` (llrv at `fa76f86`, all program tests pass), then `MCA_CPU=sifive-p550 make bench-cycles` (call latency 3). Instruction counts are unchanged from 2026-12-08 (llrv 91.8%, LLVM backend 93.3% of -O1).
+
+Speed relative to clang -O1, estimated cycles on the P550 model, overlapped / isolated geomean: clang -O0 60.0 / 51.4%, clang -O2 101.4 / 107.9%, **llrv 90.8 / 93.0%**, LLVM backend 92.1 / 89.8%. llrv per benchmark (overlapped): bintree 90.4, fib 95.0, mandel 98.3, sieve 83.7, strings 97.1, speedtest1 81.8%.
+
+Reading: the model expects an out-of-order core to hide most of what separates llrv from LLVM's backend on the in-order U74 (88.1% vs 89.0% there); estimated IPC is about 1.8-2.1 for every build. llvm-mca models no caches, branch prediction or memory-level parallelism, which matter more on an out-of-order core.
+
+## 2026-12-17: first hardware numbers, Milk-V Megrez (SiFive P550)
+
+Configuration: the builds of the prediction entry above (llrv on LLVM-mem2reg input), copied to Cloud-V environment cv-1fb8b9c4: Milk-V Megrez, ESWIN EIC7700X (`uarch eswin,eic770x`, `isa rv64imafdch_zba_zbb`), Linux 6.6.77, all cores fixed at 1.4 GHz (`performance` governor), container with a 2-CPU quota on 4 cores, shared with other users. `BOARD=cv-1fb8b9c4 make bench-board`: 5 interleaved runs per build, pinned to core 1, wall time measured on the board, outputs of every build checked against clang -O1's. Board sizes (fib 30, mandel 400, sieve 2,000,000, strings 200,000, bintree 14, speedtest1 --size 10 --memdb --testset main).
+
+Fix needed first: `tools/board` had never run on hardware and failed every benchmark: the last build's output kept the ssh text's final newline, so it never matched clang -O1's. Outputs are now compared without trailing blank lines.
+
+Speed relative to clang -O1 = time(-O1) / time(x), from the minima (ms min / median in the log, `build/board_megrez.log`):
+
+| benchmark | clang -O0 | clang -O1 | clang -O2 | llrv | LLVM backend | llrv, P550 model |
+|---|---|---|---|---|---|---|
+| lua bintree | 60.8% | 100% (1972 ms) | 103.6% | 87.8% | 88.9% | 90.4% |
+| lua fib | 43.2% | 100% (434 ms) | 101.7% | 94.4% | 95.0% | 95.0% |
+| lua mandel | 46.1% | 100% (1438 ms) | 106.4% | 106.8% | 102.1% | 98.3% |
+| lua sieve | 43.1% | 100% (774 ms) | 100.7% | 97.2% | 98.0% | 83.7% |
+| lua strings | 59.1% | 100% (820 ms) | 97.4% | 79.5% | 84.5% | 97.1% |
+| speedtest1 | 52.9% | 100% (1146 ms) | 102.3% | 77.3% | 80.2% | 81.8% |
+| **geomean** | **50.4%** | 100% | **102.0%** | **89.9%** | **91.2%** | 90.8% |
+
+- Noise: min and median within 0.5% for every build and benchmark, although the load average was 0.6-1.5 (other users on the board's other cores). Reference numbers, not thesis-grade timing, but stable.
+- Against the goal: llrv at 89.9% of clang -O1 on an out-of-order core, LLVM's backend on the same input at 91.2%; llrv is at 98.6% of LLVM's backend. This still borrows LLVM's mem2reg.
+- The prediction held at the geomean (90.8% predicted, 89.9% measured; LLVM backend 92.1 / 91.2%) but not per benchmark: strings measured 79.5% against 97.1% predicted, sieve 97.2% against 83.7%, mandel 106.8% against 98.3%. llvm-mca sees no caches, branch prediction or allocator behaviour; strings is allocation- and memory-heavy, which fits. Strings and speedtest1 are where llrv now loses most, and both lose against LLVM's backend too (84.5%, 80.2%), so part of that gap is the missing middle-end.
+- -O2 is 2% faster than -O1 here, -O0 runs at half the speed.
