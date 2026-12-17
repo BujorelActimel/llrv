@@ -217,6 +217,11 @@ MFunction :: struct {
 	// allocator gives them only registers that cost nothing extra.
 	hoisted:    [dynamic]Reg,
 	jump_tables: [dynamic]Jump_Table,
+	// Per block: the successor a __builtin_expect hint says is likely
+	// (ir.Branch_Hint, set by isel), NO_BLOCK if none. Indexed like blocks
+	// up to block layout, which reads it; passes after layout add blocks
+	// without extending it.
+	block_likely: [dynamic]u32,
 	cur_block:  u32,
 	frame_size: i64, // set by lower_frame
 	// Variadic functions: bytes at the top of the frame where a<n>-a7 are
@@ -248,6 +253,7 @@ new_incoming_object :: proc(f: ^MFunction, off: i64) -> u32 {
 // begin_block, so a block's instructions are contiguous.
 new_block :: proc(f: ^MFunction) -> u32 {
 	append(&f.blocks, MBlock{first = u32(len(f.insts))})
+	append(&f.block_likely, NO_BLOCK)
 	return u32(len(f.blocks) - 1)
 }
 

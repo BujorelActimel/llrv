@@ -2205,6 +2205,11 @@ select_cond_br :: proc(s: ^Isel, inst: ^ir.Inst, bi: u32) {
 	}
 	then_t := edge_target(s, bi, ir.value_index(inst.ops[1]))
 	else_t := edge_target(s, bi, ir.value_index(inst.ops[2]))
+	switch ir.Branch_Hint(inst.sub) {
+	case .Then: s.mf.block_likely[s.mf.cur_block] = then_t
+	case .Else: s.mf.block_likely[s.mf.cur_block] = else_t
+	case .None:
+	}
 	next := s.mf.cur_block + 1
 	cv := inst.ops[0]
 	if ir.value_tag(cv) == .Inst && s.fused_cmp[ir.value_index(cv)] {

@@ -37,6 +37,7 @@ options:
   -no-tail-dup    branch cleanup without duplicating small blocks into jumps
   -no-sched       skip instruction scheduling within blocks
   -no-copyprop    skip copy propagation after register allocation
+  -no-layout      keep blocks in source order (no block layout)
   -no-thread      isel: no jumps past switches on phis that are constant on the edge
   -no-const-divmul  isel: keep div / rem / mul by constants (no shifts and adds)
 
@@ -136,6 +137,7 @@ main :: proc() {
 		case "-no-tail-dup":     cg_opts.no_tail_dup = true
 		case "-no-sched":        cg_opts.no_sched = true
 		case "-no-copyprop":     cg_opts.no_copyprop = true
+		case "-no-layout":       cg_opts.no_layout = true
 		case "-no-thread":       cg_opts.no_thread = true
 		case "-no-const-divmul": cg_opts.no_const_divmul = true
 		case "-h", "--help":
