@@ -414,3 +414,23 @@ Speed relative to clang -O1 = time(-O1) / time(x), from the minima (ms min / med
 - Against the goal: llrv at 89.9% of clang -O1 on an out-of-order core, LLVM's backend on the same input at 91.2%; llrv is at 98.6% of LLVM's backend. This still borrows LLVM's mem2reg.
 - The prediction held at the geomean (90.8% predicted, 89.9% measured; LLVM backend 92.1 / 91.2%) but not per benchmark: strings measured 79.5% against 97.1% predicted, sieve 97.2% against 83.7%, mandel 106.8% against 98.3%. llvm-mca sees no caches, branch prediction or allocator behaviour; strings is allocation- and memory-heavy, which fits. Strings and speedtest1 are where llrv now loses most, and both lose against LLVM's backend too (84.5%, 80.2%), so part of that gap is the missing middle-end.
 - -O2 is 2% faster than -O1 here, -O0 runs at half the speed.
+
+## 2026-12-18: copy propagation (B1), boolean branch folding (B2), and placement noise on the P550
+
+Configuration as in the Megrez entry above (llrv on LLVM-mem2reg input, Homebrew clang 23.1.7 for the baselines and `opt`, see the note below; `LLVM_PREPASS=mem2reg make bench-insns`, then `BOARD=cv-1fb8b9c4 make bench-board`, 5 interleaved runs, minima).
+
+- B1 `copyprop.odin` (`8d531ae`): deletes `mv d, s` when d already holds s's value (block-local, after allocation). Lua objects: 10318 -> 9816 `mv` (LLVM's backend: 8059).
+- B2 (`bd239eb`): branch conditions peel `icmp eq/ne (ext i1), 0` and `xor i1 true` down to the compare; `!(a < b)` as a value is the inverse compare. `snez/li 1/xor` sequences in Lua: 33 -> 2.
+- Dropped: zero-extending byte loads. Only 3 of 185 `zext.b` in Lua are fed by a load; the rest extract bitfields, as in LLVM (`zext.b` is how llvm-objdump prints `andi 255`). `lb` against LLVM's `lbu` follows from llrv's sign-extended narrow values and costs the same.
+
+Speed relative to clang -O1:
+
+| | insns geomean | Megrez geomean | fib | mandel | strings | speedtest1 |
+|---|---|---|---|---|---|---|
+| before (2026-12-17) | 91.8% | 89.9% | 94.4% | 106.8% | 79.5% | 77.3% |
+| + B1 copy propagation | 91.9% | 88.7% | 92.8% | 103.0% | 77.5% | 76.8% |
+| + B2 boolean folding | 92.4% | 90.2% | 94.5% | 106.6% | 80.7% | 76.7% |
+
+The baselines' times did not move between runs (clang -O1 fib 434 ms each time; min and median within 0.5%). Yet B1, which only deletes instructions, measured 1-4% slower on fib, mandel and strings, and B2 brought fib and mandel back to where they were although B2 does not touch fib's hot path. Most likely code placement: every deletion shifts the code after it, changing the alignment of hot loops and branch targets (Mytkowicz et al., ASPLOS 2009). On this core, placement alone appears to move single benchmarks by up to about 4%, more than either change is worth, so per-change board deltas are not meaningful until the measurement samples several placements. The instruction counts are not affected by placement.
+
+Note on the toolchain: Homebrew upgraded LLVM from the pinned 23.1.4 to 23.1.7 on 2026-12-15; the 23.1.4 install no longer runs (missing z3 library). All baselines from 2026-12-17 on are 23.1.7. clang -O1 executes exactly the same number of instructions as with 23.1.4 on every benchmark (e.g. bintree 788,791,906 on 2026-12-08 and 2026-12-17), so the generated code looks unchanged.
