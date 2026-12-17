@@ -21,11 +21,19 @@ package main
 // The load average is printed around every benchmark: on a shared board,
 // other users' work shows up there.
 //
+// Placement samples: with BOARD_SEEDS="1 2 3", llrv's Lua and speedtest1
+// are also built once per seed with `-pad-seed=<s>` (0-15 nops before each
+// function: the same code at other addresses; same LLRV_FLAGS and
+// LLVM_PREPASS as bench-insns), run as extra builds, and summarized as
+// llrv's speed relative to clang -O1 over all placements (min / median /
+// max). A change smaller than that spread is not visible in one run.
+//
 // Usage: board [benchmark...]   (default: all; run through `make bench-board`)
 // Env:   BOARD (required, ssh destination such as user@host),
 //        BOARD_DIR (default llrv-bench, relative to the remote home),
 //        RUNS (default 5), BOARD_CORE (default 1), BOARD_PORT (default 22),
-//        BOARD_SCALE (default board; 1 = the qemu sizes), SSH (default ssh), SCP (default scp)
+//        BOARD_SCALE (default board; 1 = the qemu sizes), SSH (default ssh), SCP (default scp),
+//        BOARD_SEEDS (placement samples, e.g. "1 2 3"; default none)
 
 import "core:fmt"
 import "core:math"
@@ -77,6 +85,10 @@ main :: proc() {
 	}
 	if len(builds) < 2 || builds[1].name != "clang -O1" {
 		common.die("board: no builds in %s (run `LLVM_PREPASS=mem2reg make bench-insns` first)", base)
+	}
+	seeds := strings.fields(common.env("BOARD_SEEDS", ""))
+	for seed in seeds {
+		append(&builds, build_padded(base, seed))
 	}
 	benches: [dynamic]Bench
 	scripts: [dynamic]string
@@ -136,6 +148,8 @@ main :: proc() {
 	}
 	fmt.println()
 	logs := make([]f64, len(builds))
+	rows: [dynamic][]f64 // per benchmark that passed: speed of each build vs clang -O1
+	row_names: [dynamic]string
 	fail := false
 	n := 0
 	for bench in benches {
@@ -209,11 +223,13 @@ main :: proc() {
 		}
 		fmt.printf("%-16s", bench.name)
 		o1 := slice.min(times[1][:])
+		row := make([]f64, len(builds))
 		for _, i in builds {
 			slice.sort(times[i][:])
 			lo := times[i][0]
 			med := times[i][len(times[i]) / 2]
 			r := o1 / lo
+			row[i] = r
 			logs[i] += math.ln(r)
 			fmt.printf(" %20s", fmt.tprintf("%.0f/%.0f %.1f%%", lo, med, 100 * r))
 		}
@@ -224,6 +240,8 @@ main :: proc() {
 		}
 		fmt.printfln("   load %s%s", strings.join(loads[:], " -> "), " (busy: others are using the board)" if busy else "")
 		n += 1
+		append(&rows, row)
+		append(&row_names, bench.name)
 	}
 	if n > 0 {
 		fmt.printf("%-16s", "geomean")
@@ -232,7 +250,67 @@ main :: proc() {
 		}
 		fmt.println()
 	}
+	// llrv over placements: the unpadded build and every padded one
+	placed: [dynamic]int
+	for b, i in builds {
+		if b.tag == "llrv" || strings.has_prefix(b.tag, "p") {
+			append(&placed, i)
+		}
+	}
+	if n > 0 && len(placed) > 1 {
+		spread :: proc(vals: []f64) -> string {
+			slice.sort(vals)
+			return fmt.tprintf("%.1f / %.1f / %.1f%%  (spread %.1f points)",
+				100 * vals[0], 100 * vals[len(vals) / 2], 100 * vals[len(vals) - 1], 100 * (vals[len(vals) - 1] - vals[0]))
+		}
+		fmt.printfln("\nllrv over %d placements, speed relative to clang -O1, min / median / max:", len(placed))
+		vals := make([]f64, len(placed))
+		for row, k in rows {
+			for i, j in placed {
+				vals[j] = row[i]
+			}
+			fmt.printfln("%-16s %s", row_names[k], spread(vals))
+		}
+		for i, j in placed {
+			vals[j] = math.exp(logs[i] / f64(n))
+		}
+		fmt.printfln("%-16s %s", "geomean", spread(vals))
+	}
 	os.exit(1 if fail else 0)
+}
+
+// llrv's Lua and speedtest1 with -pad-seed=seed, in base/Llrv_pad<seed>.
+build_padded :: proc(base, seed: string) -> Build {
+	if _, ok := strconv.parse_u64(seed); !ok || seed == "0" {
+		common.die("board: BOARD_SEEDS must be nonzero numbers, got '%s'", seed)
+	}
+	llrv := common.env("LLRV", common.repo("build", "llrv"))
+	corpus := common.repo("census", "work", "out")
+	dir := common.path(base, common.cat("Llrv_pad", seed))
+	common.mkdir(dir)
+	compile :: proc(llrv, ll, o, seed: string) {
+		cmd: [dynamic]string
+		append(&cmd, ..common.llrv_cmd(llrv, ll, o))
+		append(&cmd, common.cat("-pad-seed=", seed))
+		r := common.run(cmd[:])
+		if !r.ok {
+			common.die("board: llrv failed on %s:\n%s", ll, common.head(r.stderr, 5))
+		}
+	}
+	objs: [dynamic]string
+	for ll in common.find_files(common.path(corpus, "lua", "ll"), ".ll") {
+		o := common.path(dir, common.cat(common.stem_of(ll), ".o"))
+		compile(llrv, ll, o, seed)
+		append(&objs, o)
+	}
+	common.link(common.path(dir, "lua"), objs[:])
+	sq: [2]string
+	for name, k in ([]string{"sqlite3", "speedtest1"}) {
+		sq[k] = common.path(dir, common.cat(name, ".o"))
+		compile(llrv, common.path(corpus, "sqlite", "ll", common.cat(name, ".ll")), sq[k], seed)
+	}
+	common.link(common.path(dir, "speedtest1"), sq[:])
+	return Build{common.cat("llrv pad ", seed), dir, common.cat("p", seed)}
 }
 
 // Lua benchmark sizes for board runs (the scripts' first argument).
