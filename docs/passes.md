@@ -54,10 +54,22 @@ Memory: allocate from `context.allocator` freely; the whole module lives in one 
 - Constants are interned per module: `ir.const_int(m, type, value)`, `const_float`, `const_null`, `const_zero`. Two equal constants are the same `Value`, so comparing values compares constants.
 - Editing: `ir.append_inst(f, block, inst)`, `ir.append_block(f)`, `ir.remove_inst(f, i)`.
 
-Not there yet, and likely needed by the first passes (add them to `src/ir` when you need them, with a unit test):
-- inserting before or after a given instruction (mem2reg puts phis at the start of a block),
-- use lists or "replace all uses of X with Y" (today: a scan over the function's operands, including `f.extra`),
-- the CFG as predecessor lists, and a dominator tree.
+Helpers for passes (all in `src/ir`, unit tests in `tests/unit/ir`):
+
+| | |
+|---|---|
+| `ir.make_inst(op, type)` | a new instruction with unused operand slots set to `NONE`; never build an `Inst{}` by hand (slot 0 would mean "instruction 0") |
+| `ir.insert_before/insert_after(f, at, inst)`, `ir.insert_at_start(f, b, inst)` | insert anywhere; returns the new id |
+| `ir.new_phi(f, b, type, n)`, `ir.set_phi_incoming(f, phi, k, value, block)` | a phi with `n` empty slots at the top of `b`, filled later |
+| `ir.inst_operands(f, &inst)` | the operand slots of any instruction (two slices, writable), including phi/switch/call operands in `f.extra`; block references included (tag `.Block`) |
+| `ir.use_counts(f)` | uses per instruction id, one scan |
+| `ir.replace_all_uses(f, old, new)` | one scan per call; for many replacements use `ir.make_replacements`, `ir.set_replacement`, `ir.apply_replacements` (chains allowed, one scan in total) |
+| `ir.build_cfg(f)` | successors and predecessors (one per edge, as LLVM), reverse postorder, `ir.reachable` |
+| `ir.build_dom_tree(f, &cfg)` | idom, tree children, O(1) `ir.dominates` (LLVM's convention for unreachable blocks) |
+
+The CFG and dominator tree are snapshots: rebuild them after changing blocks or terminators. The verifier checks SSA dominance and that each phi has one entry per predecessor edge, so a pass that breaks either is caught by `-verify-each`.
+
+Not there yet: removing a block, and removing or redirecting a CFG edge (simplifycfg will need both).
 
 ## Running and checking a pass
 
