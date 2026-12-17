@@ -69,6 +69,8 @@ Helpers for passes (all in `src/ir`, unit tests in `tests/unit/ir`):
 
 The CFG and dominator tree are snapshots: rebuild them after changing blocks or terminators. The verifier checks SSA dominance and that each phi has one entry per predecessor edge, so a pass that breaks either is caught by `-verify-each`.
 
+A conditional branch may carry a hint from `__builtin_expect` (`ir.Branch_Hint` in `inst.sub`): a pass that rewrites a `Cond_Br` keeps it, and swaps it when it swaps the targets.
+
 Not there yet: removing a block, and removing or redirecting a CFG edge (simplifycfg will need both).
 
 ## Running and checking a pass

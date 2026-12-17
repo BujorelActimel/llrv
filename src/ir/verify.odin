@@ -407,6 +407,9 @@ verify_inst :: proc(v: ^Verifier, ii: u32, fty: ^Type) {
 		check_block_ref(v, ii, inst.ops[0])
 	case .Cond_Br:
 		expect_type(v, ii, check_operand(v, ii, inst.ops[0]), T_I1, "condition")
+		if inst.sub > u8(max(Branch_Hint)) {
+			errorf(v, ii, "invalid branch hint %d", inst.sub)
+		}
 		check_block_ref(v, ii, inst.ops[1])
 		check_block_ref(v, ii, inst.ops[2])
 	case .Switch:

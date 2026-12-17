@@ -146,6 +146,16 @@ Inst_Flag :: enum u8 {
 }
 Inst_Flags :: bit_set[Inst_Flag; u8]
 
+// Which way a conditional branch is expected to go, from __builtin_expect
+// (the parser turns `br (icmp eq/ne (llvm.expect x, C), K)` into a hint and
+// drops the call). Kept in Cond_Br's sub byte. Passes that rewrite or copy a
+// conditional branch keep or swap it; the printer does not print it.
+Branch_Hint :: enum u8 {
+	None,
+	Then, // the then target is likely
+	Else, // the else target is likely
+}
+
 // One instruction, 20 bytes. Operand layout per opcode:
 //
 //   binary, FNeg     ops = {a, b}                 type = result
@@ -157,7 +167,7 @@ Inst_Flags :: bit_set[Inst_Flag; u8]
 //   Store            ops = {val, ptr}, sub = ordering
 //   Gep              ops = {base, idx0, idx1 or NONE}, type = source element type
 //   Br               ops = {dest}
-//   Cond_Br          ops = {cond, then, else}
+//   Cond_Br          ops = {cond, then, else}, sub = Branch_Hint
 //   Ret              ops = {val or NONE}
 //
 // Instructions with variable operand counts keep them in Function.extra:

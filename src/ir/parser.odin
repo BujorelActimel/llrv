@@ -27,6 +27,9 @@ Parser :: struct {
 	num_slots:   [dynamic]Value,
 	name_ids:    map[string]u32,
 	name_vals:   [dynamic]Value,
+	// dropped llvm.expect calls of this function: (the call's result as an
+	// unresolved %N / %name, expected value)
+	expects:     [dynamic][2]Value,
 	// (function, instruction, attribute group) for call-site groups
 	call_groups: [dynamic][3]u32,
 }
@@ -813,6 +816,7 @@ parse_function :: proc(p: ^Parser, is_def: bool) {
 	clear(&p.num_slots)
 	clear(&p.name_ids)
 	clear(&p.name_vals)
+	clear(&p.expects)
 	p.next_num = 0
 	params := make([dynamic]Type_Id, context.temp_allocator)
 	pattrs_first := u32(len(m.param_attrs))
@@ -958,7 +962,60 @@ parse_body :: proc(p: ^Parser, gi: u32) {
 		}
 	}
 	next(p)
+	if len(p.expects) > 0 {
+		add_branch_hints(p) // before resolve_locals: compares still name the expect results
+	}
 	resolve_locals(p)
+}
+
+// Turns dropped llvm.expect calls into branch hints: a conditional branch on
+// `icmp eq/ne %e, K`, where %e is the result of `llvm.expect(V, C)` (the
+// shape of likely(), unlikely() and Lua's l_likely), is expected to go the
+// way `C eq/ne K` goes. Matched by the result's name, before locals are
+// resolved: the same V may be expected differently in different places.
+// Other uses of an expected value give no hint.
+add_branch_hints :: proc(p: ^Parser) {
+	f := p.f
+	m := p.m
+	int_const :: proc(m: ^Module, v: Value) -> (i64, bool) {
+		if value_tag(v) != .Const || m.consts[value_index(v)].kind != .Int {
+			return 0, false
+		}
+		return i64(m.consts[value_index(v)].val), true
+	}
+	expected := make(map[Value]i64, len(p.expects), context.temp_allocator)
+	for e in p.expects {
+		if c, ok := int_const(m, e[1]); ok && e[0] != NONE {
+			expected[e[0]] = c
+		}
+	}
+	for bi := f.first_block; bi != NO_INDEX; bi = f.blocks[bi].next {
+		br := &f.insts[f.blocks[bi].last]
+		if br.op != .Cond_Br {
+			continue
+		}
+		cond := resolve(p, br.ops[0])
+		if value_tag(cond) != .Inst {
+			continue
+		}
+		cmp := &f.insts[value_index(cond)]
+		pred := ICmp_Pred(cmp.sub)
+		if cmp.op != .ICmp || (pred != .Eq && pred != .Ne) {
+			continue
+		}
+		c, k: i64
+		ok, kok: bool
+		if c, ok = expected[cmp.ops[0]]; ok {
+			k, kok = int_const(m, cmp.ops[1])
+		} else if c, ok = expected[cmp.ops[1]]; ok {
+			k, kok = int_const(m, cmp.ops[0])
+		}
+		if !kok {
+			continue
+		}
+		taken := (c == k) == (pred == .Eq)
+		br.sub = u8(Branch_Hint.Then if taken else Branch_Hint.Else)
+	}
 }
 
 is_local :: #force_inline proc(v: Value) -> bool {
@@ -1343,6 +1400,10 @@ parse_instruction :: proc(p: ^Parser) {
 				fail(p, res_pos, "dropped instruction has a result")
 			}
 			bind_slot(p, res_kind, res_num, res_name, res_pos, bind)
+			if n := len(p.expects); n > 0 && p.expects[n - 1][0] == NONE {
+				// a dropped llvm.expect: remember its result's name
+				p.expects[n - 1][0] = make_value(.Local_Num, res_num) if res_kind == .Local_Num else make_value(.Local_Name, name_id(p, res_name))
+			}
 		}
 		return
 	}
@@ -1447,6 +1508,7 @@ parse_call :: proc(p: ^Parser, inst: ^Inst, pos: u32) -> (Value, bool, u32) {
 				return NONE, false, NO_INDEX
 			}
 			if len(name) > 12 && name[:12] == "llvm.expect." {
+				append(&p.expects, [2]Value{NONE, args[1]}) // result filled in by parse_instruction
 				return args[0], false, NO_INDEX
 			}
 		}
