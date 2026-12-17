@@ -434,3 +434,24 @@ Speed relative to clang -O1:
 The baselines' times did not move between runs (clang -O1 fib 434 ms each time; min and median within 0.5%). Yet B1, which only deletes instructions, measured 1-4% slower on fib, mandel and strings, and B2 brought fib and mandel back to where they were although B2 does not touch fib's hot path. Most likely code placement: every deletion shifts the code after it, changing the alignment of hot loops and branch targets (Mytkowicz et al., ASPLOS 2009). On this core, placement alone appears to move single benchmarks by up to about 4%, more than either change is worth, so per-change board deltas are not meaningful until the measurement samples several placements. The instruction counts are not affected by placement.
 
 Note on the toolchain: Homebrew upgraded LLVM from the pinned 23.1.4 to 23.1.7 on 2026-12-15; the 23.1.4 install no longer runs (missing z3 library). All baselines from 2026-12-17 on are 23.1.7. clang -O1 executes exactly the same number of instructions as with 23.1.4 on every benchmark (e.g. bintree 788,791,906 on 2026-12-08 and 2026-12-17), so the generated code looks unchanged.
+
+## 2026-12-18: placement samples; block layout; copy propagation re-measured
+
+Method: `LLVM_PREPASS=mem2reg BOARD=cv-1fb8b9c4 BOARD_SEEDS="1 2 3 4" make bench-board` (new, `a31e6c7`): besides the usual builds, llrv's Lua and speedtest1 are rebuilt with `-pad-seed=1..4` (0-15 nops before each function, from a hash of seed and name: the same code at other addresses), and llrv's speed relative to clang -O1 is reported over the 5 placements as min / median / max. 5 interleaved runs per build; clang -O1 times identical across all runs below (fib 433-434 ms, speedtest1 1146-1148 ms). Medians are the numbers to quote; a difference inside the ranges is not a result.
+
+Placement alone, current code before block layout (`cf30e84`): bintree 87.5 / 88.2 / 89.2, fib 92.9 / 93.8 / 94.5, mandel 103.0 / 106.6 / 107.7, sieve 97.3 / 97.5 / 98.0, strings 80.8 / 81.4 / 81.7, speedtest1 75.6 / 76.3 / 76.9, **geomean 89.7 / 90.0 / 90.2%**. Single benchmarks move by up to 4.8 points (mandel), the geomean by 0.5.
+
+Block layout (`6371794`, `layout.odin`): static jumps in Lua 3108 -> 2919 (LLVM's backend 1544; most of the rest are jumps to a shared return block, which LLVM duplicates into its predecessors). Executed instructions 92.4% -> 93.4% of -O1 (llrv now executes 0.1% fewer instructions than LLVM's backend on the same input). Board, median (range) over 5 placements:
+
+| | before | block layout | block layout, without copy propagation |
+|---|---|---|---|
+| lua bintree | 88.2 (87.5-89.2) | 89.2 (88.7-89.8) | 89.9 (88.8-90.1) |
+| lua fib | 93.8 (92.9-94.5) | 95.3 (93.2-95.7) | 95.2 (94.3-95.7) |
+| lua mandel | 106.6 (103.0-107.7) | 111.6 (108.7-112.3) | 111.9 (110.9-112.7) |
+| lua sieve | 97.5 (97.3-98.0) | 97.3 (97.0-97.7) | 97.3 (96.9-97.5) |
+| lua strings | 81.4 (80.8-81.7) | 81.0 (79.6-82.8) | 83.3 (81.2-84.2) |
+| speedtest1 | 76.3 (75.6-76.9) | 77.2 (76.4-78.5) | 77.4 (76.9-78.1) |
+| **geomean** | **90.0 (89.7-90.2)** | **91.5 (90.2-91.6)** | **91.9 (91.2-92.1)** |
+
+- Block layout: +1.5 points in the geomean median; mandel's ranges do not overlap (+5), bintree, fib and speedtest1 gain about 1 point each, sieve and strings do not change. A measured benefit.
+- Copy propagation (B1, `-no-copyprop` for the last column): 0.2 points fewer executed instructions (93.2% without it), but no benefit on the P550; the medians are better without it (geomean +0.4, strings +2.3), inside overlapping ranges. Caveat: padding moves whole functions; deleting instructions also moves loops inside a function, which the samples do not randomize. Open: measure on the in-order U74, where fewer instructions should count more.
