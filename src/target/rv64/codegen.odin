@@ -63,6 +63,10 @@ Codegen_Options :: struct {
 	no_tail_dup: bool, // branch cleanup without tail duplication
 	no_sched:    bool, // skip instruction scheduling (sched.odin)
 	no_copyprop: bool, // skip copy propagation after allocation (copyprop.odin)
+	// Nonzero: 0-15 nops before each function, from a hash of the seed and
+	// the function name. Moves code without changing it, to measure how
+	// much a benchmark depends on placement (docs/measurements.md).
+	pad_seed:    u64,
 	no_thread:   bool, // isel: no jumps past switches on constant phis
 	no_const_divmul: bool, // isel: keep div / rem / mul by constants
 }
@@ -170,6 +174,11 @@ compile_module :: proc(m: ^ir.Module, opts: Codegen_Options = {}) -> Codegen_Res
 			res.sched.moved += schedule(mf).moved
 		}
 		lap(&res, .Frame, &t)
+		if opts.pad_seed != 0 {
+			for _ in 0 ..< pad_nops(opts.pad_seed, mf.name) {
+				obj.append_u32(cg.o, cg.e.text, NOP)
+			}
+		}
 		emit_function(&cg.e, mf)
 		lap(&res, .Emit, &t)
 		if opts.emit_asm {
@@ -228,4 +237,22 @@ base_name :: proc(path: string) -> string {
 		}
 	}
 	return path
+}
+
+// addi x0, x0, 0
+NOP :: u32(0x0000_0013)
+
+// Number of nops before a function for -pad-seed: FNV-1a of the name, mixed
+// with the seed (splitmix64 finalizer), modulo 16. Depends only on the seed
+// and the name, so a function moves the same way whatever else changes.
+pad_nops :: proc(seed: u64, name: string) -> int {
+	h := u64(0xcbf2_9ce4_8422_2325)
+	for c in transmute([]u8)name {
+		h = (h ~ u64(c)) * 0x0000_0100_0000_01b3
+	}
+	z := h ~ seed
+	z = (z ~ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+	z = (z ~ (z >> 27)) * 0x94d0_49bb_1331_11eb
+	z ~= z >> 31
+	return int(z % 16)
 }

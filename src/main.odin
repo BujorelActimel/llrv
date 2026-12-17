@@ -27,6 +27,8 @@ options:
   -time           print phase timings to stderr (with one line per pass)
   -regalloc=<k>   register allocator: linear (default) or naive
   -naive-funcs=<list>  functions that keep the naive allocator (bisecting)
+  -pad-seed=<n>        put 0-15 nops before each function, chosen from n and
+                       the function name (code placement samples; 0 = off)
   -check-regalloc run the allocation checker (default in debug builds)
   -no-ext-elim    skip machine extension elimination
   -no-hoist       skip hoisting constants out of loops
@@ -153,6 +155,12 @@ main :: proc() {
 					case "naive":  cg_opts.regalloc = .Naive
 					case: die("llrv: -regalloc must be linear or naive")
 					}
+				case "-pad-seed":
+					n, nok := strconv.parse_u64(v)
+					if !nok {
+						die("llrv: -pad-seed needs a number")
+					}
+					cg_opts.pad_seed = n
 				case "-opt-bisect-limit":
 					n, nok := strconv.parse_int(v)
 					if !nok {
