@@ -248,6 +248,8 @@ lua_board_size :: proc(stem: string) -> string {
 }
 
 // speedtest1 prints timings; compare without them (as insncount does).
+// Trailing blank lines are dropped: the last build's output in the ssh text
+// ends with the text's final newline, which the others do not have.
 strip_times :: proc(s: string) -> string {
 	sb := strings.builder_make()
 	for line in strings.split_lines(s) {
@@ -260,5 +262,5 @@ strip_times :: proc(s: string) -> string {
 		strings.write_string(&sb, l)
 		strings.write_byte(&sb, '\n')
 	}
-	return strings.to_string(sb)
+	return strings.trim_right_space(strings.to_string(sb))
 }
