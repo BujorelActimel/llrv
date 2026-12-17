@@ -371,3 +371,15 @@ llrv and LLVM's backend do not inline, so they are smaller than -O1 on SQLite; l
 - Instruction counts are unchanged (scheduling only reorders). U74 per benchmark: bintree 85.3, fib 87.9, mandel 104.2, sieve 85.9, strings 89.4, speedtest1 77.6%; LLVM's backend on the same input 89.0% geomean. X60: 86.6% (from 83.5%; fib 90.1, speedtest1 78.2%).
 - Caveat: the latency table is close to LLVM's U74 model, the one the estimate uses, so part of the U74 gain may be fitting the model. The X60 model, which the table does not follow, gains as much (+3.1 points), which suggests the effect is not only that. The board decides.
 - Cost on sqlite3.ll: about 11 ms (frame phase 6.4 -> 17 ms of about 175 ms total); 115k instructions in 18k regions, the largest 448. Reusing buffers across regions did not change it.
+
+## 2026-12-17: cost of the SSA checks in the verifier
+
+Configuration: llrv release build at the dominance-check commit vs the commit before it, `census/work/out/sqlite/ll/sqlite3.ll`, `llrv x.ll --verify -time`, min of 5 runs, "verify" phase only; Apple M1 Pro (noisy, indicative only).
+
+| | verify phase |
+|---|---|
+| before (structural and type checks) | 4.8 ms |
+| after (plus CFG, dominator tree, dominance of every use, phi edges) | 12.5 ms |
+| after, LLVM-mem2reg input (`build/m2r/sqlite3.ll`) | 12.5 ms (3.9 before) |
+
+The verifier is on by default only in debug builds, and off in timing runs. With `-verify-each` it runs after every pass, so a long pipeline in a debug build pays this per pass. All 36 corpus files and their LLVM-mem2reg versions pass the new checks; `make test` and `make test-ll test-lua test-sqlite LLVM_PREPASS=mem2reg` pass.

@@ -1,9 +1,12 @@
 package ir
 
+import "base:runtime"
 import "core:fmt"
+import "core:slice"
 import "core:strings"
 
-// Structural and type checks. Dominance is not checked yet.
+// Structural and type checks, then SSA checks (verify_ssa): every use is
+// dominated by its definition, and phis match the block's predecessors.
 
 Verifier :: struct {
 	m:      ^Module,
@@ -137,6 +140,7 @@ verify_function :: proc(v: ^Verifier, f: ^Function) {
 		errorf(v, NO_INDEX, "function has no blocks")
 		return
 	}
+	errors_before := len(v.errors)
 	for bi := f.first_block; bi != NO_INDEX; bi = f.blocks[bi].next {
 		blk := &f.blocks[bi]
 		if blk.first == NO_INDEX {
@@ -160,6 +164,120 @@ verify_function :: proc(v: ^Verifier, f: ^Function) {
 				seen_non_phi = true
 			}
 			verify_inst(v, ii, fty)
+		}
+	}
+	// The SSA checks build a CFG, which needs well-formed terminators.
+	if len(v.errors) == errors_before {
+		verify_ssa(v, f)
+	}
+}
+
+// SSA checks, as in LLVM's verifier:
+// - the entry block has no predecessors;
+// - a phi has one entry per predecessor edge (duplicate edges give
+//   duplicate entries, which must carry the same value);
+// - in reachable blocks, a definition dominates each use: earlier in the
+//   same block, or in a block that strictly dominates the user's block; a
+//   phi operand must dominate the end of its incoming block. Uses in
+//   unreachable blocks are not checked (LLVM does the same).
+@(private)
+verify_ssa :: proc(v: ^Verifier, f: ^Function) {
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+	ta := context.temp_allocator
+	cfg := build_cfg(f, ta)
+	dt := build_dom_tree(f, &cfg, ta)
+
+	if len(predecessors(&cfg, f.first_block)) > 0 {
+		errorf(v, NO_INDEX, "entry block has predecessors")
+	}
+
+	// Position of each instruction within its block.
+	pos := make([]u32, len(f.insts), ta)
+	for bi := f.first_block; bi != NO_INDEX; bi = f.blocks[bi].next {
+		k: u32
+		for ii := f.blocks[bi].first; ii != NO_INDEX; ii = f.nodes[ii].next {
+			pos[ii] = k
+			k += 1
+		}
+	}
+
+	incoming := make([dynamic]u32, ta)
+	preds := make([dynamic]u32, ta)
+	for bi := f.first_block; bi != NO_INDEX; bi = f.blocks[bi].next {
+		live := reachable(&cfg, bi)
+		for ii := f.blocks[bi].first; ii != NO_INDEX; ii = f.nodes[ii].next {
+			inst := &f.insts[ii]
+			if inst.op == .Phi {
+				verify_phi_edges(v, f, &cfg, ii, bi, &incoming, &preds)
+			}
+			a, b := inst_operands(f, inst)
+			for o in a {
+				verify_use(v, f, &dt, pos, ii, bi, live, o, NO_INDEX)
+			}
+			for o, k in b {
+				// a phi's extra holds (value, block) pairs: check values
+				// against the end of their incoming block
+				if inst.op == .Phi {
+					if k % 2 == 0 {
+						verify_use(v, f, &dt, pos, ii, bi, live, o, value_index(b[k + 1]))
+					}
+				} else {
+					verify_use(v, f, &dt, pos, ii, bi, live, o, NO_INDEX)
+				}
+			}
+		}
+	}
+}
+
+// One use o by instruction ii in block bi. For a phi operand, from is the
+// incoming block, else NO_INDEX.
+@(private)
+verify_use :: proc(v: ^Verifier, f: ^Function, dt: ^Dom_Tree, pos: []u32, ii, bi: u32, live: bool, o: Value, from: u32) {
+	if value_tag(o) != .Inst {
+		return
+	}
+	d := value_index(o)
+	db := f.nodes[d].block
+	if db == NO_INDEX || !live {
+		return // removed: already reported by check_operand
+	}
+	ok: bool
+	if from != NO_INDEX {
+		ok = dominates(dt, db, from) // dominates the end of the incoming block
+	} else if db == bi {
+		ok = pos[d] < pos[ii]
+	} else {
+		ok = dominates(dt, db, bi)
+	}
+	if !ok {
+		errorf(v, ii, "instruction %d does not dominate this use", d)
+	}
+}
+
+// The incoming blocks of phi ii in block bi, as a multiset, must equal the
+// predecessor edges of bi; entries for the same block must agree.
+@(private)
+verify_phi_edges :: proc(v: ^Verifier, f: ^Function, cfg: ^Cfg, ii, bi: u32, incoming, preds: ^[dynamic]u32) {
+	inst := &f.insts[ii]
+	clear(incoming)
+	clear(preds)
+	for k in 0 ..< phi_count(inst) {
+		append(incoming, value_index(phi_block(f, inst, k)))
+	}
+	append(preds, ..predecessors(cfg, bi))
+	slice.sort(incoming[:])
+	slice.sort(preds[:])
+	if !slice.equal(incoming[:], preds[:]) {
+		errorf(v, ii, "phi entries %v do not match the predecessors %v", incoming[:], preds[:])
+		return
+	}
+	n := phi_count(inst)
+	for k in 0 ..< n {
+		for j in k + 1 ..< n {
+			if phi_block(f, inst, k) == phi_block(f, inst, j) && phi_value(f, inst, k) != phi_value(f, inst, j) {
+				errorf(v, ii, "phi has different values for the same predecessor")
+				return
+			}
 		}
 	}
 }
