@@ -50,6 +50,10 @@ Isel :: struct {
 	fold_to:    []ir.Value,
 	fold_inv:   []bool,
 	skip:       []bool,
+	// `xor i1 (icmp P a, b), true` used as a value: not_of[xor] = the icmp,
+	// emitted with the inverse predicate in place of the xor (the icmp has
+	// one use and is skipped). NO_INDEX otherwise.
+	not_of:     []u32,
 	zext_load:  []bool, // integer load whose only use is a zext: lbu / lhu / lwu
 	phi_dead:   []bool, // phi whose value no real instruction can read (no copies)
 	alloca_obj: []u32,  // frame object of each alloca
@@ -81,6 +85,10 @@ analyze_uses :: proc(s: ^Isel) {
 	}
 	s.fold_inv = make([]bool, n, context.temp_allocator)
 	s.skip = make([]bool, n, context.temp_allocator)
+	s.not_of = make([]u32, n, context.temp_allocator)
+	for &x in s.not_of {
+		x = ir.NO_INDEX
+	}
 	s.zext_load = make([]bool, n, context.temp_allocator)
 	Use :: struct {
 		def:  u32,
@@ -228,8 +236,17 @@ analyze_uses :: proc(s: ^Isel) {
 		}
 	}
 
-	// branch on `icmp eq/ne (zext/sext i1 %x), 0`: look through to %x
-	// (what clang emits around __builtin_expect, whose call the parser drops)
+	// Branch conditions: peel the layers clang wraps around a boolean, so
+	// the branch tests the underlying compare (or value) directly:
+	//   icmp ne (zext/sext ... i1 %x), 0   ->  %x
+	//   icmp eq (zext/sext ... i1 %x), 0   ->  not %x
+	//   xor i1 %x, true                    ->  not %x
+	// `!p` becomes `xor (icmp ne p, null), true`, and __builtin_expect (whose
+	// call the parser drops) wraps the result in more zext/icmp layers.
+	// Every peeled instruction has one use, in the branch's block, and is
+	// not emitted (skip). fold_to[cond] = the value the branch tests,
+	// fold_inv[cond] = branch when it is false. If that value is itself a
+	// single-use icmp in the block, it becomes the compare-and-branch.
 	same_block_single :: proc(f: ^ir.Function, count: []u32, v: ir.Value, block: u32) -> (u32, bool) {
 		if ir.value_tag(v) != .Inst {
 			return 0, false
@@ -238,47 +255,110 @@ analyze_uses :: proc(s: ^Isel) {
 		return i, count[i] == 1 && f.nodes[i].block == block
 	}
 	for u in uses {
-		if u.role != .Cond || !s.fused_cmp[u.def] {
+		if u.role != .Cond {
 			continue
 		}
-		cmp := &f.insts[u.def]
-		pred := ir.ICmp_Pred(cmp.sub)
-		if pred != .Eq && pred != .Ne {
+		ci, ok := same_block_single(f, count, f.insts[u.user].ops[0], f.nodes[u.user].block)
+		if !ok {
 			continue
 		}
-		ext_v := cmp.ops[0]
-		if k0, ok0 := const_imm(s, cmp.ops[0]); ok0 && k0 == 0 {
-			ext_v = cmp.ops[1]
-		} else if k1, ok1 := const_imm(s, cmp.ops[1]); !ok1 || k1 != 0 {
-			continue
-		}
-		// a chain of single-use extensions in this block, down to an i1
-		block := f.nodes[u.def].block
-		chain: [4]u32
-		depth := 0
-		x := ext_v
-		for depth < len(chain) {
-			ei, ok := same_block_single(f, count, x, block)
-			if !ok || (f.insts[ei].op != .ZExt && f.insts[ei].op != .SExt) {
+		block := f.nodes[ci].block
+		x := ir.make_value(.Inst, ci)
+		inv := false
+		peeled: [16]u32
+		np := 0
+		for np < len(peeled) {
+			xi, single := same_block_single(f, count, x, block)
+			if !single {
 				break
 			}
-			chain[depth] = ei
-			depth += 1
-			x = f.insts[ei].ops[0]
-			if ir.value_type(m, f, x) == ir.T_I1 {
+			xinst := &f.insts[xi]
+			next := ir.NONE
+			flip := false
+			chain: [4]u32
+			depth := 0
+			if xinst.op == .Xor && xinst.type == ir.T_I1 {
+				if k, kok := const_imm(s, xinst.ops[1]); kok && k & 1 == 1 {
+					next, flip = xinst.ops[0], true
+				} else if k0, k0ok := const_imm(s, xinst.ops[0]); k0ok && k0 & 1 == 1 {
+					next, flip = xinst.ops[1], true
+				}
+			} else if xinst.op == .ICmp {
+				pred := ir.ICmp_Pred(xinst.sub)
+				ext_v := ir.NONE
+				if k0, ok0 := const_imm(s, xinst.ops[0]); ok0 && k0 == 0 {
+					ext_v = xinst.ops[1]
+				} else if k1, ok1 := const_imm(s, xinst.ops[1]); ok1 && k1 == 0 {
+					ext_v = xinst.ops[0]
+				}
+				if (pred == .Eq || pred == .Ne) && ext_v != ir.NONE {
+					// a chain of single-use extensions in this block, down to an i1
+					y := ext_v
+					for depth < len(chain) {
+						ei, eok := same_block_single(f, count, y, block)
+						if !eok || (f.insts[ei].op != .ZExt && f.insts[ei].op != .SExt) {
+							break
+						}
+						chain[depth] = ei
+						depth += 1
+						y = f.insts[ei].ops[0]
+						if ir.value_type(m, f, y) == ir.T_I1 {
+							break
+						}
+					}
+					if depth > 0 && ir.value_type(m, f, y) == ir.T_I1 {
+						next, flip = y, pred == .Eq
+					}
+				}
+			}
+			if next == ir.NONE || np + depth + 1 > len(peeled) {
 				break
 			}
+			peeled[np] = xi
+			np += 1
+			for ei in chain[:depth] {
+				peeled[np] = ei
+				np += 1
+			}
+			x = next
+			inv = inv != flip
 		}
-		if depth == 0 || ir.value_type(m, f, x) != ir.T_I1 {
-			continue
+		if np == 0 {
+			continue // the condition is already a plain compare or value
 		}
-		s.fold_to[u.def] = x
-		s.fold_inv[u.def] = pred == .Eq
-		for ei in chain[:depth] {
-			s.skip[ei] = true
+		// the condition itself (peeled[0] == ci) stays the key of the fold;
+		// it is fused (not emitted) like a compare-and-branch
+		s.fold_to[ci] = x
+		s.fold_inv[ci] = inv
+		s.fused_cmp[ci] = true
+		for pi in peeled[1:np] {
+			s.skip[pi] = true
+		}
+		if f.insts[ci].op != .ICmp {
+			s.skip[ci] = true
 		}
 		if xi, xok := same_block_single(f, count, x, block); xok && f.insts[xi].op == .ICmp {
 			s.fused_cmp[xi] = true
+		}
+	}
+
+	// `!(a < b)` as a value: the inverse compare instead of compare + xor
+	for bi := f.first_block; bi != ir.NO_INDEX; bi = f.blocks[bi].next {
+		for ii := f.blocks[bi].first; ii != ir.NO_INDEX; ii = f.nodes[ii].next {
+			x := &f.insts[ii]
+			if x.op != .Xor || x.type != ir.T_I1 || s.skip[ii] {
+				continue
+			}
+			other := ir.NONE
+			if k, kok := const_imm(s, x.ops[1]); kok && k & 1 == 1 {
+				other = x.ops[0]
+			} else if k0, k0ok := const_imm(s, x.ops[0]); k0ok && k0 & 1 == 1 {
+				other = x.ops[1]
+			}
+			if ci, ok := same_block_single(f, count, other, bi); ok && f.insts[ci].op == .ICmp && !s.fused_cmp[ci] && !s.skip[ci] {
+				s.not_of[ii] = ci
+				s.skip[ci] = true
+			}
 		}
 	}
 
@@ -612,6 +692,9 @@ use_pair :: proc(s: ^Isel, v: ir.Value) -> (lo, hi: Reg) {
 
 @(private)
 select_inst :: proc(s: ^Isel, ii: u32, bi: u32) {
+	if s.skip[ii] {
+		return // folded into a branch condition (analyze_uses)
+	}
 	inst := &s.f.insts[ii]
 	#partial switch inst.op {
 	case .Add, .Sub, .Mul, .SDiv, .UDiv, .SRem, .URem, .Shl, .LShr, .AShr, .And, .Or, .Xor:
@@ -1351,6 +1434,12 @@ OP32 := #partial [ir.Opcode]Op {
 
 @(private)
 select_int_binary :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
+	if ci := s.not_of[ii]; ci != ir.NO_INDEX {
+		inverse := s.f.insts[ci]
+		inverse.sub = u8(INVERSE_ICMP[ir.ICmp_Pred(inverse.sub)])
+		select_icmp(s, ii, &inverse) // into the xor's register
+		return
+	}
 	ty := s.m.types[inst.type]
 	if ty.kind != .Int {
 		isel_fail(s, "'%s' on a non-integer type", ir.OPCODE_NAMES[inst.op])
