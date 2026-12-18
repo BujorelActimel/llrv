@@ -5,17 +5,15 @@ package main
 // per command, minimum over N runs; totals per program, the largest file
 // (sqlite3.ll) alone, and the same numbers net of process start-up.
 //
-// Rows:
-//   - llrv on the census .ll (clang's unoptimized IR), what the thesis
-//     headline compares;
-//   - llrv on the same files after `opt -passes=mem2reg` (SSA input, the
-//     code-quality configuration of insncount). The opt run is not timed:
-//     it stands in for llrv's own mem2reg, which does not exist yet;
-//   - clang -O0 -c, -O1 -c and -O2 -c on the census .ll (the baselines).
-// Then llrv's phase breakdown (-time) and peak memory on sqlite3.ll.
-//
-// llrv has no middle-end passes yet, so "llrv vs clang -O1" compares a
-// backend-only compiler with LLVM's full pipeline. Report it as that.
+// Rows (the same names as the builds of insncount):
+//   - llrv: the census .ll (clang's unoptimized IR) with llrv's default
+//     preset, what the thesis headline compares;
+//   - llrv (no passes): -passes=, the backend alone;
+//   - LLVM backend: `opt -passes=mem2reg`, then clang -O1 with its IR passes
+//     disabled; both timed (the time of each run is the sum);
+//   - clang -O0, -O1 and -O2: `-c` on the census .ll (the baselines).
+// Then llrv's phase breakdown (-time) and peak memory on sqlite3.ll. All
+// raw numbers also go to build/results/compile.tsv for tools/report.
 //
 // Usage: compilebench [runs]   (default 5; run through `make bench-compile`)
 // Indicative unless run on a quiet machine.
@@ -66,11 +64,29 @@ Input :: struct {
 	prog: Program,
 }
 
-// Times one command shape over all inputs; mk builds the command.
-measure :: proc(name: string, inputs: []Input, runs: int, start: []string, mk: proc(in_: Input) -> []string) -> Row {
-	row := Row{name = name, start = min_ms(start, 15)}
+// Minimum wall time over `runs` runs of a sequence of commands run one after
+// the other (the time of a run is the sum), in ms.
+min_ms_seq :: proc(cmds: [][]string, runs: int) -> f64 {
+	best := max(f64)
+	for _ in 0 ..< runs {
+		total: f64
+		for cmd in cmds {
+			total += min_ms(cmd, 1)
+		}
+		best = min(best, total)
+	}
+	return best
+}
+
+// Times one command shape over all inputs; mk builds the commands (one, or
+// a sequence timed together).
+measure :: proc(name: string, inputs: []Input, runs: int, start: [][]string, mk: proc(in_: Input) -> [][]string) -> Row {
+	row := Row{name = name}
+	for c in start {
+		row.start += min_ms(c, 15)
+	}
 	for x in inputs {
-		ms := min_ms(mk(x), runs)
+		ms := min_ms_seq(mk(x), runs)
 		row.ms[x.prog] += ms
 		row.files[x.prog] += 1
 		if common.stem_of(x.ll) == "sqlite3" {
@@ -128,6 +144,20 @@ clang_cmd :: proc(opt: string, in_: Input) -> []string {
 	return cmd[:]
 }
 
+// LLVM's backend on mem2reg output: opt, then clang -O1 without IR passes.
+llvm_backend_cmds :: proc(in_: Input) -> [][]string {
+	pre := prepass_path(in_.ll)
+	cg: [dynamic]string
+	append(&cg, common.clang())
+	append(&cg, ..common.CORPUS_FLAGS)
+	append(&cg, "-O1", "-Xclang", "-disable-llvm-passes", "-c", pre, "-o", o_path(in_, "be"))
+	return slice.clone([][]string{args(common.env("OPT", "opt"), "-passes=mem2reg", "-S", in_.ll, "-o", pre), cg[:]})
+}
+
+one :: proc(cmd: []string) -> [][]string {
+	return slice.clone([][]string{cmd})
+}
+
 LLRV: string
 
 num :: proc(v: f64, width: int, suffix := "") -> string {
@@ -158,35 +188,44 @@ main :: proc() {
 	for ll in common.find_files(common.path(corpus, "sqlite", "ll"), ".ll") {
 		append(&inputs, Input{ll, .Sqlite})
 	}
-	// SSA inputs (not timed)
-	opt := common.env("OPT", "opt")
-	for x in inputs {
-		common.must(opt, "-passes=mem2reg", "-S", x.ll, "-o", prepass_path(x.ll))
-	}
+	res := common.results_begin("compile")
 
 	fmt.printfln("runs per command: %d (minimum taken); %d files; times in ms", runs, len(inputs))
 	fmt.println("net = wall minus the binary's start-up (min wall of a no-op run), per file")
 	fmt.printfln("llrv: %s", LLRV)
 	fmt.print(common.head(common.must(common.clang(), "--version"), 1))
 
+	llrv_start := one(args(LLRV, "--help"))
+	clang_start := one(args(common.clang(), "--version"))
 	rows := []Row{
-		measure("llrv", inputs[:], runs, args(LLRV, "--help"), proc(x: Input) -> []string {
-			return args(LLRV, x.ll, "-o", o_path(x, "llrv"))
+		measure("llrv", inputs[:], runs, llrv_start, proc(x: Input) -> [][]string {
+			return one(args(LLRV, x.ll, "-o", o_path(x, "llrv")))
 		}),
-		measure("llrv, mem2reg input", inputs[:], runs, args(LLRV, "--help"), proc(x: Input) -> []string {
-			return args(LLRV, prepass_path(x.ll), "-o", o_path(x, "llrv_ssa"))
+		measure("llrv (no passes)", inputs[:], runs, llrv_start, proc(x: Input) -> [][]string {
+			return one(args(LLRV, x.ll, "-passes=", "-o", o_path(x, "llrv_np")))
 		}),
-		measure("clang -O0 -c", inputs[:], runs, args(common.clang(), "--version"), proc(x: Input) -> []string {
-			return clang_cmd("-O0", x)
+		measure("LLVM backend", inputs[:], runs, slice.clone([][]string{args(common.env("OPT", "opt"), "--version"), args(common.clang(), "--version")}), llvm_backend_cmds),
+		measure("clang -O0", inputs[:], runs, clang_start, proc(x: Input) -> [][]string {
+			return one(clang_cmd("-O0", x))
 		}),
-		measure("clang -O1 -c", inputs[:], runs, args(common.clang(), "--version"), proc(x: Input) -> []string {
-			return clang_cmd("-O1", x)
+		measure("clang -O1", inputs[:], runs, clang_start, proc(x: Input) -> [][]string {
+			return one(clang_cmd("-O1", x))
 		}),
-		measure("clang -O2 -c", inputs[:], runs, args(common.clang(), "--version"), proc(x: Input) -> []string {
-			return clang_cmd("-O2", x)
+		measure("clang -O2", inputs[:], runs, clang_start, proc(x: Input) -> [][]string {
+			return one(clang_cmd("-O2", x))
 		}),
 	}
-	O0, O1 :: 2, 3
+	O0, O1 :: 3, 4
+	common.result_i(&res, "config", "runs", "", i64(runs))
+	for p in Program {
+		common.result_i(&res, "files", p == .Lua ? "lua" : "sqlite", "", i64(rows[0].files[p]))
+	}
+	for r in rows {
+		common.result_f(&res, "startup_ms", "", r.name, r.start)
+		common.result_f(&res, "compile_ms", "lua", r.name, r.ms[.Lua])
+		common.result_f(&res, "compile_ms", "sqlite", r.name, r.ms[.Sqlite])
+		common.result_f(&res, "compile_ms", "sqlite3.ll", r.name, r.big)
+	}
 
 	for net in ([]bool{false, true}) {
 		fmt.printfln("\n== %s", "net of start-up" if net else "wall time")
@@ -221,11 +260,11 @@ main :: proc() {
 	}
 	scratch := common.repo("build", "compilebench", "x.o")
 	fmt.println("\n== llrv phases, sqlite3.ll (-time, best of the runs by total)")
-	for name, input in ([2]string{"unoptimized input", "mem2reg input"}) {
-		ll := sq if input == 0 else prepass_path(sq)
+	for name, cfg in ([2]string{"llrv", "llrv (no passes)"}) {
 		best, best_out := max(f64), ""
 		for _ in 0 ..< runs {
-			out := common.run({LLRV, ll, "-o", scratch, "-time"}).stderr
+			cmd := args(LLRV, sq, "-o", scratch, "-time") if cfg == 0 else args(LLRV, sq, "-passes=", "-o", scratch, "-time")
+			out := common.run(cmd).stderr
 			for line in strings.split_lines(out) {
 				if strings.has_prefix(line, "total") {
 					v, _ := strconv.parse_f64(strings.fields(line)[1])
@@ -237,13 +276,29 @@ main :: proc() {
 		}
 		fmt.printfln("-- %s", name)
 		fmt.print(best_out)
+		for line in strings.split_lines(best_out) {
+			f := strings.fields(line)
+			if len(f) == 3 && f[2] == "ms" {
+				v, _ := strconv.parse_f64(f[1])
+				common.result_f(&res, "phase_ms", f[0], name, v) // a pass inside "passes" is indented
+			}
+		}
 	}
 
 	fmt.println("\n== peak memory, sqlite3.ll (MB)")
-	fmt.printfln("%-22s %s", "llrv", num(peak_mb({LLRV, sq, "-o", scratch}), 8))
-	fmt.printfln("%-22s %s", "llrv, mem2reg input", num(peak_mb({LLRV, prepass_path(sq), "-o", scratch}), 8))
 	big_in := Input{sq, .Sqlite}
-	fmt.printfln("%-22s %s", "clang -O0 -c", num(peak_mb(clang_cmd("-O0", big_in)), 8))
-	fmt.printfln("%-22s %s", "clang -O1 -c", num(peak_mb(clang_cmd("-O1", big_in)), 8))
-	fmt.printfln("%-22s %s", "clang -O2 -c", num(peak_mb(clang_cmd("-O2", big_in)), 8))
+	be := llvm_backend_cmds(big_in)
+	peaks := []struct{ name: string, mb: f64 } {
+		{"llrv", peak_mb({LLRV, sq, "-o", scratch})},
+		{"llrv (no passes)", peak_mb({LLRV, sq, "-passes=", "-o", scratch})},
+		{"LLVM backend", max(peak_mb(be[0]), peak_mb(be[1]))}, // the larger of opt and codegen
+		{"clang -O0", peak_mb(clang_cmd("-O0", big_in))},
+		{"clang -O1", peak_mb(clang_cmd("-O1", big_in))},
+		{"clang -O2", peak_mb(clang_cmd("-O2", big_in))},
+	}
+	for p in peaks {
+		fmt.printfln("%-22s %s", p.name, num(p.mb, 8))
+		common.result_f(&res, "peak_mb", "sqlite3.ll", p.name, p.mb)
+	}
+	common.results_write(&res)
 }
