@@ -781,3 +781,19 @@ Pass study with `ABLATE_BASE=llrv` (`make ablate`): each LLVM pass on top of `ll
 llrv's own versions, each added to the default pipeline (executed instructions, default 98.7%):
 - simplifycfg (`c5f67af`: constant branches, unreachable blocks, bypassing jump-only blocks, merging straight-line blocks), before and after inlining: 98.8%, but sqlite3.ll compiles in 425 ms instead of 367 ms (the pass takes 69 ms; it bypasses 17,749 jump-only blocks and merges 10,689, which the backend's branch cleanup already handled). A negative result: not in a preset.
 - jump-threading (`a5a6004`: edges whose outcome is a constant phi value, or the same condition on the single-predecessor chain above, bypassing blocks that hold only phis, the compare and the branch; no block copies): 620 edges in sqlite3.ll, 13 ms; 98.8% (+0.1). LLVM's +3.0 needs what this version leaves out: copying small blocks to thread through them, and value facts beyond a single-predecessor chain. Not in a preset yet.
+
+## 2026-12-18: jump threading with block copies; LLVM's passes through llrv's own backend
+
+- llrv's jump threading now also copies blocks of up to 6 instructions (`35c621d`; SSA repaired through stack slots and mem2reg; no threading across loop headers): sqlite3.ll 837 edges, 225 copies, 30 ms; executed instructions 98.7 -> 98.9% of -O1 (+0.2). Not in a preset.
+- With the parser reading `poison`, `freeze` and constant callees (decisions.md), llrv compiles the output of some LLVM passes, so the study can measure them with llrv's own backend (`ABLATE_BASE=llrv`, gain over llrv's default pipeline, executed instructions):
+
+| LLVM pass on top of llrv's pipeline | gain, LLVM's backend | gain, llrv's backend |
+|---|---|---|
+| jump-threading | +3.0 | **+3.6** |
+| tailcallelim | +0.5 | +0.1 |
+| loop-rotate | +0.2 | +0.0 |
+| inline (again) | +1.2 | **-0.8** |
+| early-cse<memssa> | +1.9 | **-1.2** |
+| licm | +0.7 | **-2.5** |
+
+- Readings: LLVM's jump threading is worth +3.6 with llrv's backend too, so the gain is real and llrv's version captures +0.2 of it; on sqlite3BtreeTableMoveto (15% fewer executed instructions with LLVM's) it leaves 30 fewer unconditional jumps and 8 fewer compares (blocks merged while threading, compares whose outcome a dominating test implies). The passes that make values live longer or keep more values live at once (more CSE, LICM, more inlining) lose with llrv's backend while they win with LLVM's: llrv's register allocator, not the middle-end, limits those gains now.
