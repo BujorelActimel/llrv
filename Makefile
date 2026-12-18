@@ -34,9 +34,9 @@ SRC     := $(shell find src -name '*.odin')
 OBJ_SRC := $(wildcard src/obj/*.odin)
 RV_SRC  := $(wildcard src/target/rv64/*.odin)
 COMMON  := $(wildcard tools/common/*.odin)
-TOOLS   := link qemu smoke objtest emittest datatest lltest luatest sqlitetest roundtrip gencases elfbench compilebench insncount insnprof cycles board report ablate
+TOOLS   := link qemu smoke objtest emittest datatest lltest luatest sqlitetest roundtrip gencases elfbench compilebench insncount insnprof cycles board report ablate irgap
 
-.PHONY: all release debug tools test test-unit test-obj test-emit test-data test-ll test-lua test-sqlite test-backend test-smoke roundtrip bench-elf bench-compile bench-insns bench-cycles bench-board report report-log ablate gencases clean
+.PHONY: all release debug tools test test-unit test-obj test-emit test-data test-ll test-lua test-sqlite test-backend test-smoke roundtrip bench-elf bench-compile bench-insns bench-cycles bench-board report report-log ablate irgap gencases clean
 .SECONDEXPANSION:
 
 all: release
@@ -149,6 +149,11 @@ report-log: report
 # compiled by llrv; executed instructions under qemu.
 ablate: test-lua test-sqlite $(B)/tools/ablate $(B)/llrv
 	LLRV=$(B)/llrv $(B)/tools/ablate $(PIPELINES)
+
+# IR gap report (tools/irgap): llrv's IR after IRGAP_LLRV (default: the
+# default preset) against opt's after IRGAP_OPT (default: mem2reg), per function.
+irgap: $(B)/tools/irgap $(B)/llrv
+	LLRV=$(B)/llrv $(B)/tools/irgap $(FILES)
 
 gencases: $(B)/tools/gencases
 	$(B)/tools/gencases
