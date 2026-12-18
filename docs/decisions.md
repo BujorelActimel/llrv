@@ -167,3 +167,11 @@ Older entries in this file and in `measurements.md` name the scripts that were c
 **Decision.** `copyprop.odin` stays enabled by default although the Megrez (P550, out-of-order) shows no benefit (`docs/measurements.md`, 2026-12-18: geomean median 91.5% with it, 91.9% without, overlapping ranges). It removes 0.2 points of executed instructions, which should matter more on the in-order U74 of the VisionFive 2.
 
 **Revisit** with the first placement-sampled U74 run (`BOARD_SEEDS`, `LLRV_FLAGS=-no-copyprop` for the comparison): if it shows no benefit there either, turn it off by default (CLAUDE.md, 4.3: no pass in a preset without a measured benefit) and report it as a negative result.
+
+## 2026-12-18: working target is clang -O2; middle-end passes are planned, not stretch
+
+**Decision.** With both commitments met early (`docs/measurements.md`, 2026-12-18 report: 17.7x faster than clang -O1 on sqlite3.ll, 91.7% of -O1 on the P550 with llrv's own passes), the working target becomes approaching clang -O2 (101.9% of -O1 on the P550). The thesis commitments stay as stated (80% of -O1, 5x compile time). Inlining, attribute inference and the scalar and loop passes move from stretch to plan.
+
+**How.** The order of passes comes from a measurement, not the catalog order: `tools/ablate` measures what each LLVM pass adds to LLVM's mem2reg output on our benchmarks (compiled by llrv), and `tools/irgap` shows per function where llrv's IR stays larger than LLVM's. The compile-time budget is unchanged: the default preset must stay at least 5x faster than clang -O1; costlier passes go into `aggressive`.
+
+**Still open.** Keeping TBAA tags in the IR (needed by redundant-load and dead-store elimination): decided after the ablation shows what those passes are worth.
