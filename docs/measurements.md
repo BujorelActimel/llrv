@@ -669,7 +669,7 @@ Load average around each benchmark (other users of a shared board show up here):
 
 ## 2026-12-18: pass study (tools/ablate)
 
-Method: `make ablate` (commits `f3a0ed2`, `...` rerun for module-level passes): each census .ll through `opt -passes=<pipeline>`, then LLVM's backend (clang -O1 without IR passes; always, so every pipeline is comparable) and llrv (`-passes=`, when it accepts opt's output); Lua and speedtest1 run under qemu, executed instructions (a proxy), outputs checked against clang -O1. "Gain" = points of the geomean speed relative to clang -O1 over the pipeline's base (mem2reg, or the cleanup base `mem2reg,instcombine,simplifycfg`), within one backend. LLVM 23.1.7.
+Method: `make ablate` (`305012e`, rerun for module-level passes and the TBAA and inlining variants at `cfede6c`): each census .ll through `opt -passes=<pipeline>`, then LLVM's backend (clang -O1 without IR passes; always, so every pipeline is comparable) and llrv (`-passes=`, when it accepts opt's output); Lua and speedtest1 run under qemu, executed instructions (a proxy), outputs checked against clang -O1. "Gain" = points of the geomean speed relative to clang -O1 over the pipeline's base (mem2reg, or the cleanup base `mem2reg,instcombine,simplifycfg`), within one backend. LLVM 23.1.7.
 
 | pass (added to mem2reg) | gain, LLVM backend | gain, llrv | | pass (on the cleanup base) | gain, LLVM backend |
 |---|---|---|---|---|---|
