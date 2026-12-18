@@ -124,3 +124,33 @@ round_trips :: proc(t: ^testing.T, out: string) {
 	again := ir.print_module(parse(out))
 	testing.expect_value(t, again, out)
 }
+
+@(test)
+split_block_moves_tail_and_fixes_phis :: proc(t: ^testing.T) {
+	context.allocator = arena()
+	m := parse(`define i32 @f(i32 %x, i1 %c) {
+entry:
+  %a = add i32 %x, 1
+  %b = add i32 %a, 2
+  br i1 %c, label %join, label %join
+join:
+  %p = phi i32 [ %b, %entry ], [ %b, %entry ]
+  ret i32 %p
+}
+`)
+	f := &m.funcs[0]
+	ids := inst_ids(f)
+	entry := f.first_block
+	nb := ir.split_block(f, ids[1]) // before %b
+	testing.expect_value(t, f.blocks[entry].next, nb)
+	testing.expect_value(t, f.blocks[entry].last, ids[0])
+	testing.expect_value(t, f.blocks[nb].first, ids[1])
+	br := ir.make_inst(.Br, ir.T_VOID)
+	br.ops[0] = ir.make_value(.Block, nb)
+	ir.append_inst(f, entry, br)
+	errs := ir.verify_module(m)
+	testing.expectf(t, len(errs) == 0, "%v", errs)
+	out := ir.print_module(m)
+	testing.expect(t, strings.contains(out, "phi i32 [ %5, %4 ], [ %5, %4 ]"), out) // both edges now from the new block
+	round_trips(t, out)
+}

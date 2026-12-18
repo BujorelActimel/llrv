@@ -566,6 +566,81 @@ set_phi_incoming :: proc(f: ^Function, i: u32, k: u32, value: Value, block: u32)
 	f.extra[s + 1] = make_value(.Block, block)
 }
 
+// Creates an empty block right after block b in the layout.
+insert_block_after :: proc(f: ^Function, b: u32) -> u32 {
+	nb := u32(len(f.blocks))
+	next := f.blocks[b].next
+	append(&f.blocks, Block{first = NO_INDEX, last = NO_INDEX, prev = b, next = next})
+	f.blocks[b].next = nb
+	if next == NO_INDEX {
+		f.last_block = nb
+	} else {
+		f.blocks[next].prev = nb
+	}
+	return nb
+}
+
+// Moves instruction `at` and everything after it in its block into a new
+// block placed right after it, and returns the new block. The terminator
+// moves with them, so phis in the successors that named the old block as
+// incoming now name the new one. The old block is left without a
+// terminator: the caller adds one.
+split_block :: proc(f: ^Function, at: u32) -> u32 {
+	b := f.nodes[at].block
+	assert(b != NO_INDEX, "split at a removed instruction")
+	nb := insert_block_after(f, b)
+	old := &f.blocks[b]
+	prev := f.nodes[at].prev
+	f.blocks[nb].first = at
+	f.blocks[nb].last = old.last
+	if prev == NO_INDEX {
+		old.first = NO_INDEX
+		old.last = NO_INDEX
+	} else {
+		f.nodes[prev].next = NO_INDEX
+		old.last = prev
+	}
+	f.nodes[at].prev = NO_INDEX
+	for i := at; i != NO_INDEX; i = f.nodes[i].next {
+		f.nodes[i].block = nb
+	}
+	// successors' phis: incoming from b becomes incoming from nb
+	term := &f.insts[f.blocks[nb].last]
+	targets: [dynamic]u32
+	targets.allocator = context.temp_allocator
+	#partial switch term.op {
+	case .Br:
+		append(&targets, value_index(term.ops[0]))
+	case .Cond_Br:
+		append(&targets, value_index(term.ops[1]), value_index(term.ops[2]))
+	case .Switch:
+		append(&targets, value_index(switch_default(f, term)))
+		for k in 0 ..< switch_cases(term) {
+			append(&targets, value_index(switch_case_block(f, term, k)))
+		}
+	}
+	from, to := make_value(.Block, b), make_value(.Block, nb)
+	for t, ti in targets {
+		seen := false
+		for u in targets[:ti] {
+			seen ||= u == t
+		}
+		if seen {
+			continue // each target's phis once
+		}
+		for ii := f.blocks[t].first; ii != NO_INDEX && f.insts[ii].op == .Phi; ii = f.nodes[ii].next {
+			phi := &f.insts[ii]
+			s0 := u32(phi.ops[0])
+			for k in 0 ..< phi_count(phi) {
+				if f.extra[s0 + 2 * k + 1] == from {
+					f.extra[s0 + 2 * k + 1] = to
+				}
+			}
+		}
+	}
+	return nb
+}
+
 // Unlinks instruction i from its block. Its id stays valid but unused.
 remove_inst :: proc(f: ^Function, i: u32) {
 	n := f.nodes[i]
