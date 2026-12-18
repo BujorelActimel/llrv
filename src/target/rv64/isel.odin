@@ -98,6 +98,9 @@ analyze_uses :: proc(s: ^Isel) {
 	uses: [dynamic]Use
 	uses.allocator = context.temp_allocator
 	count := make([]u32, n, context.temp_allocator)
+	if !s.cg.no_isel_dce {
+		mark_dead(s)
+	}
 	note :: proc(uses: ^[dynamic]Use, count: []u32, v: ir.Value, user: u32, role: Use_Role) {
 		if v != ir.NONE && ir.value_tag(v) == .Inst {
 			append(uses, Use{ir.value_index(v), user, role})
@@ -107,6 +110,9 @@ analyze_uses :: proc(s: ^Isel) {
 	for bi := f.first_block; bi != ir.NO_INDEX; bi = f.blocks[bi].next {
 		for ii := f.blocks[bi].first; ii != ir.NO_INDEX; ii = f.nodes[ii].next {
 			inst := &f.insts[ii]
+			if s.skip[ii] {
+				continue // dead (mark_dead): its uses do not count
+			}
 			#partial switch inst.op {
 			case .Load:
 				note(&uses, count, inst.ops[0], ii, .Load_Ptr)
@@ -378,6 +384,83 @@ analyze_uses :: proc(s: ^Isel) {
 		}
 	}
 	_ = m
+}
+
+// Dead code elimination in isel: a pure instruction whose result no
+// instruction reads, after removing those that are dead themselves, is not
+// emitted (skip). LLVM's selection DAG drops such nodes the same way, so
+// IR that a middle-end pass left unswept (GVN leaves the zext / sext of a
+// compare it replaced) costs nothing. Pure: arithmetic, compares, casts,
+// GEP, select, and loads that are neither volatile nor atomic. Uses by
+// phis count (dead phi webs are found later, with phi_dead).
+@(private)
+mark_dead :: proc(s: ^Isel) {
+	f := s.f
+	n := len(f.insts)
+	pure :: proc(inst: ^ir.Inst) -> bool {
+		#partial switch inst.op {
+		case .Load:
+			return .Volatile not_in inst.flags && ir.Ordering(inst.sub) == .Not_Atomic
+		case .ICmp, .FCmp, .FNeg, .Gep, .Select:
+			return true
+		}
+		return ir.is_binary(inst.op) || ir.is_cast(inst.op)
+	}
+	nuses := make([]u32, n, context.temp_allocator)
+	count :: #force_inline proc(nuses: []u32, v: ir.Value) {
+		if v != ir.NONE && ir.value_tag(v) == .Inst {
+			nuses[ir.value_index(v)] += 1
+		}
+	}
+	for bi := f.first_block; bi != ir.NO_INDEX; bi = f.blocks[bi].next {
+		for ii := f.blocks[bi].first; ii != ir.NO_INDEX; ii = f.nodes[ii].next {
+			inst := &f.insts[ii]
+			#partial switch inst.op {
+			case .Phi:
+				for k in 0 ..< ir.phi_count(inst) {
+					count(nuses, ir.phi_value(f, inst, k))
+				}
+			case .Call:
+				count(nuses, ir.call_callee(f, inst))
+				for a in ir.call_args(f, inst) {
+					count(nuses, a)
+				}
+			case .Switch:
+				count(nuses, ir.switch_cond(f, inst))
+			case .Br:
+			case .Cond_Br:
+				count(nuses, inst.ops[0])
+			case:
+				for o in inst.ops {
+					count(nuses, o)
+				}
+			}
+		}
+	}
+	work: [dynamic]u32
+	work.allocator = context.temp_allocator
+	for bi := f.first_block; bi != ir.NO_INDEX; bi = f.blocks[bi].next {
+		for ii := f.blocks[bi].first; ii != ir.NO_INDEX; ii = f.nodes[ii].next {
+			if nuses[ii] == 0 && pure(&f.insts[ii]) {
+				s.skip[ii] = true
+				append(&work, ii)
+			}
+		}
+	}
+	for len(work) > 0 {
+		inst := &f.insts[pop(&work)]
+		for o in inst.ops { // pure instructions keep all operands in ops
+			if o == ir.NONE || ir.value_tag(o) != .Inst {
+				continue
+			}
+			x := ir.value_index(o)
+			nuses[x] -= 1
+			if nuses[x] == 0 && !s.skip[x] && pure(&f.insts[x]) {
+				s.skip[x] = true
+				append(&work, x)
+			}
+		}
+	}
 }
 
 // The constant byte offset of a GEP whose indices are all constants.
@@ -2123,6 +2206,9 @@ phi_copies :: proc(s: ^Isel, pred, succ: u32) {
 			if v == ir.make_value(.Inst, ii) {
 				break // the phi's own value: nothing to copy
 			}
+			if x, ok := edge_equal(s, pred, succ, v); ok {
+				v = x
+			}
 			hazard := ir.value_tag(v) == .Inst && f.insts[ir.value_index(v)].op == .Phi &&
 				f.nodes[ir.value_index(v)].block == succ
 			append(&copies, Copy{dst = s.vreg_of[ii], src = v, hazard = hazard, temp = NO_REG})
@@ -2149,6 +2235,63 @@ phi_copies :: proc(s: ^Isel, pred, succ: u32) {
 			push(s.mf, mk_mv(c.dst, c.temp))
 		}
 	}
+}
+
+// A register value equal to the integer constant `v` on the edge
+// pred -> succ: pred ends in `br (icmp eq x, C)` and the edge is the taken
+// one (or `icmp ne` and the edge is the other), so x == C there. The phi
+// copy then reads x, which the allocator usually coalesces, in place of an
+// `li`: `if (flag) flag = f(); ... phi [0, %no], [%r, %yes]` costs no
+// instruction on the hot edge. Conservative about x: an instruction or
+// argument isel keeps in a register, of the phi's type.
+@(private)
+edge_equal :: proc(s: ^Isel, pred, succ: u32, v: ir.Value) -> (ir.Value, bool) {
+	if s.cg.no_edge_eq || ir.value_tag(v) != .Const {
+		return v, false
+	}
+	k, ok := const_imm(s, v)
+	if !ok {
+		return v, false
+	}
+	f := s.f
+	last := f.blocks[pred].last
+	if last == ir.NO_INDEX {
+		return v, false
+	}
+	br := &f.insts[last]
+	if br.op != .Cond_Br || br.ops[1] == br.ops[2] || ir.value_tag(br.ops[0]) != .Inst {
+		return v, false
+	}
+	cmp := &f.insts[ir.value_index(br.ops[0])]
+	if cmp.op != .ICmp {
+		return v, false
+	}
+	pred_k := ir.ICmp_Pred(cmp.sub)
+	taken := ir.value_index(br.ops[1]) == succ
+	if !((pred_k == .Eq && taken) || (pred_k == .Ne && !taken)) {
+		return v, false
+	}
+	x := cmp.ops[0]
+	if ck, cok := const_imm(s, cmp.ops[1]); !cok || ck != k || ir.value_tag(cmp.ops[1]) != .Const {
+		x = cmp.ops[1]
+		if ck0, cok0 := const_imm(s, cmp.ops[0]); !cok0 || ck0 != k || ir.value_tag(cmp.ops[0]) != .Const {
+			return v, false
+		}
+	}
+	if ir.value_type(s.m, f, x) != ir.value_type(s.m, f, v) {
+		return v, false
+	}
+	#partial switch ir.value_tag(x) {
+	case .Arg:
+		return x, true
+	case .Inst:
+		xi := ir.value_index(x)
+		if s.skip[xi] || s.addr_only[xi] || s.vreg_of[xi] == NO_REG || is_pair(s.m, f.insts[xi].type) {
+			return v, false
+		}
+		return x, true
+	}
+	return v, false
 }
 
 // The MIR target for the edge pred -> succ of a conditional branch: succ

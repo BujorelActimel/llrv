@@ -1026,3 +1026,18 @@ Load average around each benchmark (other users of a shared board show up here):
 | gvn + jump-threading | +2.9 | -2.8 | |
 
 - Reading: GVN would cost llrv 3.2 points, nearly all in luaV_execute: values kept in registers across the interpreter loop are spilled whole by llrv's allocator (a store at each definition, a load at each use, copies on the back edge), which is worse than the reloads they replaced. GVN is not built; the missing piece is live-range splitting within loops. The remaining loss of extra CSE (-0.5) is of the same kind plus a compare kept as a phi value (the trap flag).
+
+## 2026-12-18: dead code and edge-equal phi copies in isel; GVN turns positive
+
+- Correction to the reading above: the GVN loss was not spills. Static stack traffic in luaV_execute is the same with and without GVN (247 vs 240 stack loads). The per-dispatch path (5.4M executions on fib) cost 15 instructions against 11, from three things: a `snez` for a `zext`/`sext` of the trap-flag compare that GVN left dead (llrv ran no passes after opt, and isel emitted dead instructions), an `li t3, 0` because GVN made the trap flag a loop-carried `phi [0, %no-trap], [%r, %trap]`, and the `j` of that copy's edge block. Live-range splitting would not have helped, so it was not built.
+- Two isel changes, each switchable: `mark_dead` skips pure instructions whose result nothing reads (`-no-isel-dce`; LLVM's selection DAG does the same), and `edge_equal` makes a phi copy of a constant C read x on an edge where the branch's `icmp eq/ne x, C` proves x == C (`-no-edge-eq`), so the copy coalesces away and the edge needs no block. Test: `tests/ll/edge_eq.ll`.
+- Pass study, `ABLATE_BASE=llrv build/tools/ablate "llrv default" "llrv default +gvn" "llrv default +licm" "llrv default +early-cse<memssa>"` (executed instructions, no llrv passes on opt's output; the previous entry applied sink-cmp, so the base differs slightly):
+
+| pipeline | llrv's backend | gain | before (previous entry) |
+|---|---|---|---|
+| llrv default | 102.3% | | 102.0% |
+| + gvn | 103.0% | **+0.7** | -3.2 |
+| + early-cse<memssa> | 102.8% | +0.5 | -0.5 |
+| + licm | 99.9% | -2.3 | -2.1 |
+
+- Reading: GVN and MemorySSA EarlyCSE now pay with llrv's backend, so a GVN pass in llrv is worth building. LICM still loses; its cause is not yet known (next investigation).

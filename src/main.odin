@@ -43,6 +43,9 @@ options:
   -no-retdup      skip return duplication before frame lowering
   -no-thread      isel: no jumps past switches on phis that are constant on the edge
   -no-const-divmul  isel: keep div / rem / mul by constants (no shifts and adds)
+  -no-isel-dce    isel: emit pure instructions whose result nothing uses
+  -no-edge-eq     isel: phi copies of a constant that the edge's eq/ne compare
+                  proves equal to a register stay li (no register reuse)
 
 middle-end (docs/passes.md):
   -passes=<list>        run these passes / presets, comma-separated
@@ -146,6 +149,8 @@ main :: proc() {
 		case "-no-retdup":       cg_opts.no_retdup = true
 		case "-no-thread":       cg_opts.no_thread = true
 		case "-no-const-divmul": cg_opts.no_const_divmul = true
+		case "-no-isel-dce":     cg_opts.no_isel_dce = true
+		case "-no-edge-eq":      cg_opts.no_edge_eq = true
 		case "-h", "--help":
 			fmt.print(USAGE)
 			return
