@@ -6,6 +6,9 @@ package opt
 //   - B branches on a phi of B (or an icmp of such a phi and a constant)
 //     whose value from P is a constant: clang's `a && b` and `a || b` give
 //     `phi i1 [false, %x], [%c, %y]`, then a branch on it;
+//   - B switches on a phi of B whose value from P is a constant: clang's
+//     cleanup blocks (`switch i32 %cleanup.dest`, a phi of constants after
+//     mem2reg), the pattern behind most of LLVM's gain on SQLite;
 //   - B branches on a value C that P's own terminator already branches on,
 //     and P reaches B only through C's true (or only its false) edge; or,
 //     walking back from P through blocks with a single predecessor (at most
@@ -55,6 +58,7 @@ JT :: struct {
 	m:       ^ir.Module,
 	f:       ^ir.Function,
 	cfg:     ^ir.Cfg,
+	dirty:   []bool, // blocks changed this round: the CFG snapshot is stale for them
 	escapes: []bool, // value used outside its block other than by a successor's phi on that edge
 }
 
@@ -131,6 +135,9 @@ known_on_edge :: proc(s: ^JT, b, p: u32, c: ir.Value) -> (outcome, known: bool) 
 	// the same condition and was left through one side only
 	cur, next := p, b
 	for _ in 0 ..< CHAIN_MAX {
+		if s.dirty[cur] {
+			return false, false // its edges changed this round: the snapshot is stale
+		}
 		t := &f.insts[f.blocks[cur].last]
 		if t.op == .Cond_Br && t.ops[0] == c {
 			then_b, else_b := ir.value_index(t.ops[1]), ir.value_index(t.ops[2])
@@ -157,10 +164,12 @@ known_on_edge :: proc(s: ^JT, b, p: u32, c: ir.Value) -> (outcome, known: bool) 
 bypassable :: proc(s: ^JT, b: u32) -> bool {
 	f := s.f
 	t := f.blocks[b].last
-	if f.insts[t].op != .Cond_Br {
-		return false
+	c: ir.Value
+	#partial switch f.insts[t].op {
+	case .Cond_Br: c = f.insts[t].ops[0]
+	case .Switch:  c = ir.NONE // only phis may come before a switch
+	case:          return false
 	}
-	c := f.insts[t].ops[0]
 	for ii := f.blocks[b].first; ii != t; ii = f.nodes[ii].next {
 		op := f.insts[ii].op
 		if op != .Phi && !(op == .ICmp && ir.make_value(.Inst, ii) == c) {
@@ -236,6 +245,7 @@ jump_thread :: proc(ctx: ^Pass_Context, m: ^ir.Module, f: ^ir.Function) -> (chan
 		dt := ir.build_dom_tree(f, &cfg, context.temp_allocator)
 		compute_escapes(&s)
 		dirty := make([]bool, len(f.blocks), context.temp_allocator)
+		s.dirty = dirty
 		loop_header := make([]bool, len(f.blocks), context.temp_allocator)
 		for b := f.first_block; b != ir.NO_INDEX; b = f.blocks[b].next {
 			for p in ir.predecessors(&cfg, b) {
@@ -249,16 +259,24 @@ jump_thread :: proc(ctx: ^Pass_Context, m: ^ir.Module, f: ^ir.Function) -> (chan
 		slot_of := make(map[u32]u32, 16, context.temp_allocator) // demoted value -> its slot
 
 		for b := f.blocks[f.first_block].next; b != ir.NO_INDEX; b = f.blocks[b].next {
-			if dirty[b] || !ir.reachable(&cfg, b) || loop_header[b] || f.insts[f.blocks[b].last].op != .Cond_Br {
+			term_op := f.insts[f.blocks[b].last].op
+			if dirty[b] || !ir.reachable(&cfg, b) || loop_header[b] || (term_op != .Cond_Br && term_op != .Switch) {
 				continue
 			}
 			simple := bypassable(&s, b)
-			if !simple && !copyable(f, b) {
+			// switches only by bypass (their cleanup-dest blocks are phis and
+			// the switch); copying a switch block with other instructions
+			// broke SSA in one SQLite function (resolveExprStep), not yet
+			// understood: left out until it is
+			if !simple && (term_op == .Switch || !copyable(f, b)) {
 				continue
 			}
 			t := f.blocks[b].last
-			c := f.insts[t].ops[0]
-			then_b, else_b := ir.value_index(f.insts[t].ops[1]), ir.value_index(f.insts[t].ops[2])
+			c := f.insts[t].ops[0] if term_op == .Cond_Br else ir.NONE
+			then_b, else_b: u32
+			if term_op == .Cond_Br {
+				then_b, else_b = ir.value_index(f.insts[t].ops[1]), ir.value_index(f.insts[t].ops[2])
+			}
 			preds := ir.predecessors(&cfg, b)
 			any := false
 			for p, pi in preds {
@@ -267,11 +285,17 @@ jump_thread :: proc(ctx: ^Pass_Context, m: ^ir.Module, f: ^ir.Function) -> (chan
 				if dup || dirty[p] || p == b {
 					continue
 				}
-				outcome, known := known_on_edge(&s, b, p, c)
+				outcome, known: bool
+				target: u32
+				if term_op == .Cond_Br {
+					outcome, known = known_on_edge(&s, b, p, c)
+					target = then_b if outcome else else_b
+				} else {
+					target, known = switch_target_on_edge(&s, b, p)
+				}
 				if !known {
 					continue
 				}
-				target := then_b if outcome else else_b
 				if target == b || dirty[target] || loop_header[target] {
 					continue
 				}
@@ -552,3 +576,25 @@ repair_uses :: proc(s: ^JT, demoted: []Demoted, home: []u32, slot_of: ^map[u32]u
 	}
 }
 
+
+// The successor a switch in b takes on the edge from p, when the switch is
+// on a phi of b whose value from p is a constant.
+@(private = "file")
+switch_target_on_edge :: proc(s: ^JT, b, p: u32) -> (u32, bool) {
+	f, m := s.f, s.m
+	sw := &f.insts[f.blocks[b].last]
+	cond := ir.switch_cond(f, sw)
+	if ir.value_tag(cond) != .Inst || f.nodes[ir.value_index(cond)].block != b || f.insts[ir.value_index(cond)].op != .Phi {
+		return 0, false
+	}
+	k, ok := int_const(m, incoming(f, ir.value_index(cond), p))
+	if !ok {
+		return 0, false
+	}
+	for i in 0 ..< ir.switch_cases(sw) {
+		if ck, _ := int_const(m, ir.switch_case_value(f, sw, i)); ck == k {
+			return ir.value_index(ir.switch_case_block(f, sw, i)), true
+		}
+	}
+	return ir.value_index(ir.switch_default(f, sw)), true
+}
