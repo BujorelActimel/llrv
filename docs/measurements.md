@@ -666,3 +666,28 @@ Load average around each benchmark (other users of a shared board show up here):
 - Cycle estimates are llvm-mca models: no caches, branch prediction or memory-level parallelism; they rank builds, absolute IPC is not a prediction.
 - The board numbers are from one board; a shared or virtualized board gives reference numbers only. Without placement samples, single-benchmark differences of a few percent can be code placement alone (docs/measurements.md, 2026-12-18).
 
+
+## 2026-12-18: pass study (tools/ablate)
+
+Method: `make ablate` (commits `f3a0ed2`, `...` rerun for module-level passes): each census .ll through `opt -passes=<pipeline>`, then LLVM's backend (clang -O1 without IR passes; always, so every pipeline is comparable) and llrv (`-passes=`, when it accepts opt's output); Lua and speedtest1 run under qemu, executed instructions (a proxy), outputs checked against clang -O1. "Gain" = points of the geomean speed relative to clang -O1 over the pipeline's base (mem2reg, or the cleanup base `mem2reg,instcombine,simplifycfg`), within one backend. LLVM 23.1.7.
+
+| pass (added to mem2reg) | gain, LLVM backend | gain, llrv | | pass (on the cleanup base) | gain, LLVM backend |
+|---|---|---|---|---|---|
+| inline | **+4.5** | **+4.0** | | inline, then cleanup again | **+6.4** (99.1% of -O1) |
+| gvn | +2.9 | (rejected) | | newgvn | +1.5 |
+| early-cse<memssa> | +2.6 | +1.4 | | gvn | +1.3 |
+| jump-threading | +2.6 | (rejected) | | early-cse<memssa> | +1.2 |
+| early-cse | +2.2 | +1.6 | | jump-threading | +1.1 |
+| tailcallelim | +1.0 | +0.0 | | tailcallelim | +1.0 |
+| globalopt | +0.9 | (rejected) | | early-cse | +0.8 |
+| licm | +0.6 | **-1.8** | | loop-rotate | +0.4 |
+| loop-rotate | +0.2 | +0.4 | | sccp | +0.2 |
+| simplifycfg | +0.2 | (rejected) | | licm | -0.2 |
+| sroa, adce, dse, memcpyopt, reassociate, indvars, loop-unroll, function-attrs, deadargelim | -0.1 to +0.1 | | | the same passes | -0.1 to +0.1 |
+| sccp, correlated-propagation, newgvn, ipsccp | -0.6 to -0.7 | sccp +0.5 | | | |
+| instcombine | **-2.5** | (rejected) | | | |
+
+- Full pipelines with LLVM's backend: `default<O1>` 100.1%, `default<O2>` 105.3% of clang -O1; mem2reg alone 93.2% (llrv: 93.4%); the cleanup base alone 92.7%.
+- TBAA: gvn 96.1% with opt's default alias analysis against 96.0% with `-aa-pipeline=basic-aa`; early-cse<memssa> 95.8 / 95.7%; on the cleanup base 94.0 / 93.9%. Type-based alias analysis is worth about 0.1 point here.
+- llrv rejects most opt output (first problem per pipeline: `poison`, `freeze`, fast-math flags such as `nnan`, `samesign`, `readnone` parameters, `fastcc`, `bitcast`, `llvm.smax`); that column is the subset it accepts.
+- Readings: inlining is the largest single gain by far (call-heavy speedtest1 88.7 -> 94.4%, bintree 89.3 -> 98.1%), at +70% IR. Redundancy elimination (early-cse with memory, gvn) is next. instcombine alone makes LLVM's backend slower on this input (mandel 102 -> 95%), and LICM makes llrv's code slower (-1.8, likely register pressure in llrv's allocator): neither is a simple win. All numbers are the instruction proxy; each pass llrv implements is confirmed on a board.

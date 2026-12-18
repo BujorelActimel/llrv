@@ -175,3 +175,9 @@ Older entries in this file and in `measurements.md` name the scripts that were c
 **How.** The order of passes comes from a measurement, not the catalog order: `tools/ablate` measures what each LLVM pass adds to LLVM's mem2reg output on our benchmarks (compiled by llrv), and `tools/irgap` shows per function where llrv's IR stays larger than LLVM's. The compile-time budget is unchanged: the default preset must stay at least 5x faster than clang -O1; costlier passes go into `aggressive`.
 
 **Still open.** Keeping TBAA tags in the IR (needed by redundant-load and dead-store elimination): decided after the ablation shows what those passes are worth.
+
+## 2026-12-18: middle-end order from the pass study; no TBAA for now
+
+**Decision.** From the pass study (`docs/measurements.md`, 2026-12-18): first EarlyCSE with memory (dominator-scoped value numbering plus redundant-load removal within a memory generation; llrv backend +1.4 to +1.6, cheap, and the cleanup inlining needs), then inlining with a cost model followed by that cleanup (+4.0 alone with llrv's backend, +6.4 with cleanup on LLVM's), then tail-call elimination and the jump-threading cases the backend does not already handle. LICM waits until llrv's allocator handles the pressure (-1.8 with llrv's backend). instcombine-style rewriting only pattern by pattern, each measured (instcombine as a whole loses 2.5 points on LLVM's backend here).
+
+**TBAA not kept** (G4): it is worth about 0.1 point to gvn and early-cse on our benchmarks; not worth an IR change and parse time now. Revisit if a later pass needs it.
