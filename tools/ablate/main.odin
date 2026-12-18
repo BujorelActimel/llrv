@@ -22,8 +22,13 @@ package main
 // Instruction counts are a proxy (docs/measurements.md); board runs for the
 // leading candidates come later.
 //
+// With ABLATE_BASE=llrv the starting point is llrv's own output instead of
+// the census .ll: `llrv -passes=default --emit-ll`, then each pass on top
+// (no mem2reg prefix, no cleanup group). That answers which pass would
+// still add something to llrv's pipeline as it is.
+//
 // Usage: ablate [pipeline-name...]   (default: all; `make ablate`)
-// Env:   LLRV (default build/llrv), OPT (default opt), CLANG
+// Env:   LLRV (default build/llrv), OPT (default opt), CLANG, ABLATE_BASE
 
 import "core:fmt"
 import "core:math"
@@ -88,6 +93,16 @@ then :: proc(base, name, pass: string) -> string {
 
 pipelines :: proc() -> []Pipeline {
 	out: [dynamic]Pipeline
+	if common.env("ABLATE_BASE", "") == "llrv" {
+		// llrv's default pipeline output, then each pass; "verify" is the base
+		append(&out, Pipeline{"llrv default", "base", "verify", ""})
+		for c in CANDIDATES {
+			append(&out, Pipeline{common.cat("llrv default +", c[0]), "on llrv", c[1], ""})
+		}
+		append(&out, Pipeline{"llrv default +gvn +jump-threading", "on llrv", "gvn,jump-threading", ""})
+		append(&out, Pipeline{"llrv default +default<O2>", "full", "default<O2>", ""})
+		return out[:]
+	}
 	append(&out, Pipeline{"mem2reg", "base", "mem2reg", ""})
 	for c in CANDIDATES {
 		append(&out, Pipeline{common.cat("+", c[0]), "single", then("mem2reg", c[0], c[1]), ""})
@@ -151,6 +166,21 @@ main :: proc() {
 	sq_ll := []string{common.path(corpus, "sqlite", "ll", "sqlite3.ll"), common.path(corpus, "sqlite", "ll", "speedtest1.ll")}
 	base := common.repo("build", "ablate")
 	common.mkdir(base)
+	if common.env("ABLATE_BASE", "") == "llrv" {
+		// the inputs become llrv's own output after its default pipeline
+		dir := common.path(base, "llrv_base")
+		common.mkdir(dir)
+		conv :: proc(llrv, dir: string, files: []string) -> []string {
+			out := make([]string, len(files))
+			for ll, i in files {
+				out[i] = common.path(dir, common.cat(common.stem_of(ll), ".ll"))
+				common.must(llrv, ll, "-passes=default", "--emit-ll", "-o", out[i])
+			}
+			return out
+		}
+		lua_ll = conv(llrv, dir, lua_ll)
+		sq_ll = conv(llrv, dir, sq_ll)
+	}
 
 	benches: [dynamic]Bench
 	for script in common.find_files(common.repo("tests", "lua"), ".lua") {
@@ -302,7 +332,7 @@ main :: proc() {
 			fmt.printfln("%-28s FAILED (see messages above)", p.name)
 			continue
 		}
-		ref_name := "mem2reg" if p.group == "single" else "cleanup" if p.group == "on cleanup" else ""
+		ref_name := "mem2reg" if p.group == "single" else "cleanup" if p.group == "on cleanup" else "llrv default" if p.group == "on llrv" else ""
 		g_be := geo(m.be, ref_counts)
 		g_l := geo(m.llrv, ref_counts) if m.llrv_ok else 0
 		gain_be, gain_l := "", ""
