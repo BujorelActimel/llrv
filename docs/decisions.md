@@ -181,3 +181,11 @@ Older entries in this file and in `measurements.md` name the scripts that were c
 **Decision.** From the pass study (`docs/measurements.md`, 2026-12-18): first EarlyCSE with memory (dominator-scoped value numbering plus redundant-load removal within a memory generation; llrv backend +1.4 to +1.6, cheap, and the cleanup inlining needs), then inlining with a cost model followed by that cleanup (+4.0 alone with llrv's backend, +6.4 with cleanup on LLVM's), then tail-call elimination and the jump-threading cases the backend does not already handle. LICM waits until llrv's allocator handles the pressure (-1.8 with llrv's backend). instcombine-style rewriting only pattern by pattern, each measured (instcombine as a whole loses 2.5 points on LLVM's backend here).
 
 **TBAA not kept** (G4): it is worth about 0.1 point to gvn and early-cse on our benchmarks; not worth an IR change and parse time now. Revisit if a later pass needs it.
+
+## 2026-12-18: the parser reads `poison`, `freeze` and constant callees
+
+**Decision.** To compile opt's output (the pass study measures LLVM passes with llrv's backend): `poison` is read as `undef`, `%r = freeze %x` binds `%r` to `%x`, and a call may have a constant callee (`inttoptr`, `getelementptr`, `null`), lowered as an indirect call.
+
+**Why it is sound.** Replacing poison by undef is a refinement LLVM itself allows (undef is more defined). freeze only guarantees a concrete value, and llrv's backend gives every value a concrete bit pattern. A constant callee is an indirect call through a known address (opt's gvn propagates sentinels such as SQLite's `(void*)-1` into calls on dead paths).
+
+**Scope.** None of these occur in the census input; llrv's own passes do not produce them. Still rejected: `bitcast` (gvn's coercions between integer and floating-point loads), fast-math flags, `samesign`, `llvm.smax` and friends.

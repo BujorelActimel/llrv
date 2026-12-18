@@ -690,7 +690,10 @@ parse_const :: proc(p: ^Parser, ty: Type_Id) -> Value {
 			next(p)
 			return const_undef(m, ty)
 		case "poison":
-			fail(p, pos, "'poison' is not supported")
+			// read as undef: a refinement LLVM allows (undef is more defined
+			// than poison); the census input has none, opt output has some
+			next(p)
+			return const_undef(m, ty)
 		case "getelementptr":
 			return parse_const_gep(p)
 		case "inttoptr", "ptrtoint":
@@ -1163,6 +1166,16 @@ parse_instruction :: proc(p: ^Parser) {
 	} else if word == "musttail" {
 		fail(p, pos, "musttail calls are not supported")
 	}
+	if word == "freeze" && has_result {
+		// `%r = freeze <ty> %x` is %x: llrv's backend gives every value a
+		// concrete bit pattern, which is what freeze guarantees. Absent from
+		// the census input; opt's jump threading inserts it.
+		next(p)
+		v, _ := parse_typed_value(p)
+		skip_attachments(p)
+		bind_slot(p, res_kind, res_num, res_name, res_pos, v)
+		return
+	}
 	op, known := lookup_opcode(word)
 	if !known {
 		fail(p, pos, "unsupported instruction '%s'", word)
@@ -1473,7 +1486,13 @@ parse_call :: proc(p: ^Parser, inst: ^Inst, pos: u32) -> (Value, bool, u32) {
 		if is_word(p, "asm") {
 			fail(p, p.tok.pos, "inline asm is not supported")
 		}
-		fail(p, p.tok.pos, "expected callee, got '%s'", tok_desc(p))
+		if is_word(p, "inttoptr") || is_word(p, "getelementptr") || is_word(p, "null") {
+			// a constant callee (opt's gvn propagates sentinels such as
+			// SQLite's (void*)-1 into calls on dead paths): an indirect call
+			callee = parse_const(p, T_PTR)
+		} else {
+			fail(p, p.tok.pos, "expected callee, got '%s'", tok_desc(p))
+		}
 	}
 
 	args := make([dynamic]Value, context.temp_allocator)
