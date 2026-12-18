@@ -10,7 +10,7 @@ Last updated: 2026-12-18. Numbers come from `make report` (the latest full repor
 | M1 hello world | Nov 5 - Nov 25 | done Nov 29 |
 | M2 language coverage, Lua runs | Nov 26 - Dec 31 | done Nov 29 |
 | M3 register allocation, SQLite speedtest1 | Jan - mid Feb | done (linear scan Dec 5, speedtest1 hash identical) |
-| M4 middle-end core, backend cleanup | mid Feb - Mar 15 | in progress: own mem2reg (default preset), backend passes; pass study next |
+| M4 middle-end core, backend cleanup | mid Feb - Mar 15 | in progress: mem2reg, early-cse, inlining, globaldce (default preset), backend passes |
 
 About two months ahead of schedule. Both thesis commitments are met; the working target is now to approach clang -O2 (`decisions.md`, 2026-12-18).
 
