@@ -24,7 +24,9 @@ verify_module :: proc(m: ^Module) -> []string {
 		}
 	}
 	for &f in m.funcs {
-		verify_function(&v, &f)
+		if !is_removed(m, &f) {
+			verify_function(&v, &f)
+		}
 	}
 	return v.errors[:]
 }

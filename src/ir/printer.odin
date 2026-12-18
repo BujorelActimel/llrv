@@ -33,12 +33,12 @@ print_module :: proc(m: ^Module) -> string {
 	}
 
 	for &g in m.globals {
-		if g.kind == .Var {
+		if g.kind == .Var && .Removed not_in g.flags {
 			print_global_var(&pr, &g)
 		}
 	}
 	for &g in m.globals {
-		if g.kind == .Func {
+		if g.kind == .Func && .Removed not_in g.flags {
 			strings.write_byte(b, '\n')
 			print_function(&pr, &g)
 		}

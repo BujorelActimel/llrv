@@ -113,6 +113,10 @@ compile_module :: proc(m: ^ir.Module, opts: Codegen_Options = {}) -> Codegen_Res
 
 	cg.syms = make([]obj.Symbol_Id, len(m.globals))
 	for g, i in m.globals {
+		if .Removed in g.flags {
+			cg.syms[i] = obj.Symbol_Id(0xFFFF_FFFF) // nothing refers to it
+			continue
+		}
 		cg.syms[i] = global_symbol(&cg, g)
 	}
 	for gi in m.var_order {
@@ -134,6 +138,9 @@ compile_module :: proc(m: ^ir.Module, opts: Codegen_Options = {}) -> Codegen_Res
 	}
 	defer virtual.arena_destroy(&fn_arena)
 	for &f, i in m.funcs {
+		if ir.is_removed(m, &f) {
+			continue
+		}
 		context.allocator = virtual.arena_allocator(&fn_arena)
 		context.temp_allocator = context.allocator
 		mf := isel_function(&cg, &f, u32(i))

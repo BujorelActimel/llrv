@@ -224,6 +224,9 @@ run_pipeline :: proc(m: ^ir.Module, opts: Options) -> Result {
 		switch p.kind {
 		case .Function:
 			for &f in m.funcs {
+				if ir.is_removed(m, &f) {
+					continue
+				}
 				ctx.function = m.globals[f.global].name
 				if len(opts.only_funcs) > 0 && !contains(opts.only_funcs, ctx.function) {
 					st.skipped += 1

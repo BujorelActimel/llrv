@@ -27,6 +27,7 @@ options:
   -time           print phase timings to stderr (with one line per pass)
   -regalloc=<k>   register allocator: linear (default) or naive
   -naive-funcs=<list>  functions that keep the naive allocator (bisecting)
+  -inline-threshold=<n> inline callees of at most n instructions (default 40)
   -pad-seed=<n>        put 0-15 nops before each function, chosen from n and
                        the function name (code placement samples; 0 = off)
   -check-regalloc run the allocation checker (default in debug builds)
@@ -160,6 +161,10 @@ main :: proc() {
 					case "linear": cg_opts.regalloc = .Linear
 					case "naive":  cg_opts.regalloc = .Naive
 					case: die("llrv: -regalloc must be linear or naive")
+					}
+				case "-inline-threshold":
+					if !opt.set_inline_threshold(v) {
+						die("llrv: -inline-threshold needs a number")
 					}
 				case "-pad-seed":
 					n, nok := strconv.parse_u64(v)

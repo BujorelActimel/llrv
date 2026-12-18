@@ -257,7 +257,14 @@ Linkage :: enum u8 { External, Internal, Private }
 
 Global_Kind :: enum u8 { Unresolved, Var, Func }
 
-Global_Flag :: enum u8 { Constant, Unnamed_Addr, Local_Unnamed_Addr, Dso_Local, Hidden }
+// Removed: deleted by a pass (globaldce); nothing refers to it any more, and
+// codegen, the printer, the verifier and the pass manager skip it.
+Global_Flag :: enum u8 { Constant, Unnamed_Addr, Local_Unnamed_Addr, Dso_Local, Hidden, Removed }
+
+// Is function f deleted (its global is Removed)?
+is_removed :: #force_inline proc(m: ^Module, f: ^Function) -> bool {
+	return .Removed in m.globals[f.global].flags
+}
 Global_Flags :: bit_set[Global_Flag; u8]
 
 Global :: struct {
@@ -406,6 +413,17 @@ const_str :: proc(m: ^Module, t: Type_Id, data: []u8) -> Value {
 	first := u32(len(m.bytes))
 	append(&m.bytes, ..data)
 	return add_const(m, Const{kind = .Str, type = t, first = first, n = u32(len(data))})
+}
+
+// The values a constant refers to (elements, constant expression operands),
+// empty for constants that hold none (Int, Float, Null, Zero, Undef, Str:
+// a string's bytes are not values).
+const_refs :: proc(m: ^Module, c: ^Const) -> []Value {
+	#partial switch c.kind {
+	case .Array, .Struct, .Gep, .Int_To_Ptr, .Ptr_To_Int:
+		return const_operands(m, c)
+	}
+	return nil
 }
 
 const_operands :: proc(m: ^Module, c: ^Const) -> []Value {
