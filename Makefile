@@ -34,9 +34,9 @@ SRC     := $(shell find src -name '*.odin')
 OBJ_SRC := $(wildcard src/obj/*.odin)
 RV_SRC  := $(wildcard src/target/rv64/*.odin)
 COMMON  := $(wildcard tools/common/*.odin)
-TOOLS   := link qemu smoke objtest emittest datatest lltest luatest sqlitetest roundtrip gencases elfbench compilebench insncount insnprof cycles board
+TOOLS   := link qemu smoke objtest emittest datatest lltest luatest sqlitetest roundtrip gencases elfbench compilebench insncount insnprof cycles board report
 
-.PHONY: all release debug tools test test-unit test-obj test-emit test-data test-ll test-lua test-sqlite test-backend test-smoke roundtrip bench-elf bench-compile bench-insns bench-cycles bench-board gencases clean
+.PHONY: all release debug tools test test-unit test-obj test-emit test-data test-ll test-lua test-sqlite test-backend test-smoke roundtrip bench-elf bench-compile bench-insns bench-cycles bench-board report report-log gencases clean
 .SECONDEXPANSION:
 
 all: release
@@ -128,6 +128,22 @@ bench-cycles: $(B)/tools/cycles
 # Wall time on a RISC-V board over ssh (BOARD=user@host) of the bench-insns builds.
 bench-board: $(B)/tools/board
 	$(B)/tools/board
+
+# The full benchmark report (tools/report): the tests, then every benchmark,
+# then one Markdown document in build/report/report.md. The board run needs
+# BOARD=host (and BOARD_SEEDS="1 2 3 4" for placement samples). report-log
+# also appends the report to docs/measurements.md.
+REPORT_TOOLS := $(addprefix $(B)/tools/,report insncount compilebench cycles board)
+report: test $(REPORT_TOOLS) $(B)/llrv
+	LLRV=$(B)/llrv $(B)/tools/insncount
+	LLRV=$(B)/llrv $(B)/tools/compilebench $(RUNS)
+	MCA_CPU=sifive-u74 $(B)/tools/cycles
+	MCA_CPU=sifive-p550 $(B)/tools/cycles
+	$(if $(BOARD),LLRV=$(B)/llrv $(B)/tools/board,@echo "report: BOARD not set, no board run (BOARD=host BOARD_SEEDS=\"1 2 3 4\")")
+	LLRV=$(B)/llrv $(B)/tools/report > /dev/null
+
+report-log: report
+	LLRV=$(B)/llrv REPORT_LOG=1 $(B)/tools/report > /dev/null
 
 gencases: $(B)/tools/gencases
 	$(B)/tools/gencases
