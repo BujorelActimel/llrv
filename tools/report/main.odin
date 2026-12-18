@@ -236,7 +236,10 @@ main :: proc() {
 		big_net := net(comp.rows, "sqlite3.ll", O1, 1) / net(comp.rows, "sqlite3.ll", "llrv", 1)
 		append(&sum, row("compile time, sqlite3.ll", fmt.tprintf("%.1fx faster than clang -O1 (%.1fx net of start-up)", o1 / l, big_net), "at least 5x (stretch 10x)", "measured (wall, min of runs)"))
 		append(&sum, row("compile time, SQLite (3 files) total", fmt.tprintf("%.1fx", sq_r), "at least 5x", "measured"))
-		append(&sum, row(fmt.tprintf("compile time, Lua (%.0f small files) total", nlua), fmt.tprintf("%.1fx wall, %.1fx net of start-up", lua_r, lua_net), "at least 5x", "measured; wall dominated by process start-up"))
+		// net times subtract a measured start-up; on a noisy machine that can
+		// exceed the compile itself, and a negative time is not a result
+		lua_net_text := fmt.tprintf("%.1fx", lua_net) if lua_net > 0 && net(comp.rows, "lua", "llrv", nlua) > 0 else "n/a (start-up measurement too noisy)"
+		append(&sum, row(fmt.tprintf("compile time, Lua (%.0f small files) total", nlua), fmt.tprintf("%.1fx wall, %s net of start-up", lua_r, lua_net_text), "at least 5x", "measured; wall dominated by process start-up"))
 	}
 	if insn.rows != nil {
 		_, g := speed(insn.rows, "insns", "llrv", items(insn.rows, "insns"))
