@@ -138,8 +138,13 @@ main :: proc() {
 	append(&cmd, ..scripts[:])
 	append(&cmd, fmt.tprintf("%s:%s/lua/", board, rdir))
 	common.must(..cmd[:])
-	info := remote(ssh, port, board, "uname -srm; (grep -m1 -E 'isa|uarch' /proc/cpuinfo; grep -m1 -i 'model name' /proc/cpuinfo) 2>/dev/null; nproc")
+	info := remote(ssh, port, board, "uname -srm; (grep -m1 -E 'isa|uarch' /proc/cpuinfo; grep -m1 -i 'model name' /proc/cpuinfo; grep -m1 -E 'uarch' /proc/cpuinfo) 2>/dev/null; nproc; cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null")
 	fmt.printfln("board %s:\n%s", board, strings.trim_space(info))
+	out := common.results_begin("board")
+	common.result(&out, "config", "board", "", board)
+	common.result(&out, "config", "info", "", strings.join(strings.split_lines(strings.trim_space(info)), " | "))
+	common.result_i(&out, "config", "runs", "", i64(runs))
+	common.result(&out, "config", "seeds", "", strings.join(seeds[:], " "))
 	fmt.printfln("wall time on the board, %d interleaved runs per build; ms (min / median); speed relative to clang -O1 from the minima\n", runs)
 
 	fmt.printf("%-16s", "benchmark")
@@ -242,6 +247,11 @@ main :: proc() {
 		n += 1
 		append(&rows, row)
 		append(&row_names, bench.name)
+		for b, i in builds {
+			common.result_f(&out, "ms_min", bench.name, b.name, times[i][0])
+			common.result_f(&out, "ms_median", bench.name, b.name, times[i][len(times[i]) / 2])
+		}
+		common.result(&out, "load", bench.name, "", strings.join(loads[:], " -> "))
 	}
 	if n > 0 {
 		fmt.printf("%-16s", "geomean")
@@ -276,6 +286,10 @@ main :: proc() {
 		}
 		fmt.printfln("%-16s %s", "geomean", spread(vals))
 	}
+	if fail {
+		common.result(&out, "fail", "outputs", "", "outputs differ or runs missing")
+	}
+	common.results_write(&out)
 	os.exit(1 if fail else 0)
 }
 

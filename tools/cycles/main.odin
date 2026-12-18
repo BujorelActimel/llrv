@@ -21,7 +21,9 @@ package main
 // address stack on an in-order core). An ESTIMATE, not a measurement; the
 // board decides.
 //
-// Input: the builds left by `LLVM_PREPASS=mem2reg make bench-insns` in
+// Raw numbers go to build/results/cycles_<MCA_CPU>.tsv for tools/report.
+//
+// Input: the builds left by `make bench-insns` in
 // build/insncount/ (clang -O0/-O1/-O2, llrv, LLVM's backend alone).
 //
 // Usage: cycles [benchmark...]   (default: all; run through `make bench-cycles`)
@@ -83,7 +85,7 @@ main :: proc() {
 		}
 	}
 	if len(builds) < 2 || builds[1].name != "clang -O1" {
-		common.die("cycles: no builds in %s (run `LLVM_PREPASS=mem2reg make bench-insns` first)", base)
+		common.die("cycles: no builds in %s (run `make bench-insns` first)", base)
 	}
 	benches: [dynamic]Bench
 	for s in ([]string{"bintree", "fib", "mandel", "sieve", "strings"}) {
@@ -200,6 +202,18 @@ main :: proc() {
 		}
 		fmt.println()
 	}
+	rout := common.results_begin(common.cat("cycles_", cpu))
+	common.result(&rout, "config", "cpu", "", cpu)
+	common.result(&rout, "config", "call_latency", "", common.env("MCA_CALL_LATENCY", "3"))
+	for bench, k in benches {
+		for b, bi in builds {
+			r := results[k][bi]
+			common.result_f(&rout, "cycles_overlapped", bench.name, b.name, r.overlapped)
+			common.result_f(&rout, "cycles_isolated", bench.name, b.name, r.isolated)
+			common.result_i(&rout, "insns", bench.name, b.name, i64(r.insns))
+		}
+	}
+	common.results_write(&rout)
 	fmt.println("\nabsolute numbers (millions): instructions / overlapped cycles / isolated cycles, and IPC (overlapped)")
 	for bench, k in benches {
 		fmt.printf("%-16s", bench.name)
