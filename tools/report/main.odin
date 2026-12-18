@@ -7,8 +7,10 @@ package main
 //   compile.tsv        compile time, llrv phases, peak memory
 //   cycles_<cpu>.tsv   llvm-mca cycle estimates (sifive-u74, sifive-p550)
 //   board.tsv          wall time on a RISC-V board, placement samples
-// A results file is used only when it was measured at the current commit;
-// otherwise the report says it was left out. Every ratio is computed here
+// A results file is used when it was measured at the current commit, or at
+// another clean commit with no change under src/ since (so a report-tool or
+// docs commit does not invalidate an hour of measurements); otherwise the
+// report says it was left out. Every ratio is computed here
 // from the raw numbers, relative to clang -O1 (100% = as fast as -O1).
 //
 // Output: build/report/report.md (printed too). With REPORT_LOG=1 the
@@ -42,8 +44,10 @@ BUILD_NOTES :: [][2]string{
 Source :: struct {
 	name:  string,
 	title: string,
-	rows:  []Row, // nil when missing or stale
-	note:  string,
+	rows:   []Row, // nil when missing or stale
+	note:   string,
+	failed: bool, // some benchmark's outputs differed between builds
+	checks: bool, // the tool compares the programs' outputs
 }
 
 sb: strings.Builder
@@ -127,11 +131,16 @@ load :: proc(name, title, commit: string) -> Source {
 	}
 	c := common.result_text(rows, "meta", "commit", "")
 	if c != commit {
-		s.note = fmt.aprintf("left out: measured at %s, not %s", c, commit)
-		return s
+		clean := !strings.has_suffix(c, "+") && !strings.has_suffix(commit, "+")
+		same_src := clean && common.run({"git", "-C", common.root(), "diff", "--quiet", c, "HEAD", "--", "src"}).ok
+		if !same_src {
+			s.note = fmt.aprintf("left out: measured at %s, and the compiler changed since (now %s)", c, commit)
+			return s
+		}
+		s.note = fmt.aprintf("measured at %s (no change under src/ since)", c)
 	}
 	if common.result_text(rows, "fail", "outputs", "") != "" || len(items(rows, "fail")) > 0 {
-		s.note = "FAILED: outputs differ between builds (see the tool's output)"
+		s.failed = true
 	}
 	s.rows = rows
 	return s
@@ -155,10 +164,12 @@ main :: proc() {
 	commit := common.git_commit()
 	date := strings.trim_space(common.run({"date", "-u", "+%Y-%m-%d %H:%M UTC"}).stdout)
 	insn := load("insncount", "executed instructions (qemu)", commit)
+	insn.checks = true
 	comp := load("compile", "compile time", commit)
 	u74 := load("cycles_sifive-u74", "cycle estimate, SiFive U74 (VisionFive 2, in-order)", commit)
 	p550 := load("cycles_sifive-p550", "cycle estimate, SiFive P550 (Megrez, out-of-order)", commit)
 	board := load("board", "wall time on a board", commit)
+	board.checks = true
 	sources := []^Source{&comp, &insn, &u74, &p550, &board}
 
 	line("# llrv benchmark report, %s, commit %s", date, commit)
@@ -217,22 +228,31 @@ main :: proc() {
 		l := num(comp.rows, "compile_ms", "sqlite3.ll", "llrv")
 		lua_r := num(comp.rows, "compile_ms", "lua", O1) / num(comp.rows, "compile_ms", "lua", "llrv")
 		sq_r := num(comp.rows, "compile_ms", "sqlite", O1) / num(comp.rows, "compile_ms", "sqlite", "llrv")
-		append(&sum, []string{"compile time, sqlite3.ll", fmt.tprintf("%.1fx faster than clang -O1", o1 / l), "at least 5x (stretch 10x)", "measured (wall, min of runs)"})
-		append(&sum, []string{"compile time, Lua / SQLite totals", fmt.tprintf("%.1fx / %.1fx", lua_r, sq_r), "at least 5x", "measured"})
+		net :: proc(rows: []Row, it, b: string, files: f64) -> f64 {
+			return num(rows, "compile_ms", it, b) - files * num(rows, "startup_ms", "", b)
+		}
+		nlua := num(comp.rows, "files", "lua", "")
+		lua_net := net(comp.rows, "lua", O1, nlua) / net(comp.rows, "lua", "llrv", nlua)
+		big_net := net(comp.rows, "sqlite3.ll", O1, 1) / net(comp.rows, "sqlite3.ll", "llrv", 1)
+		append(&sum, []string{"compile time, sqlite3.ll", fmt.tprintf("%.1fx faster than clang -O1 (%.1fx net of start-up)", o1 / l, big_net), "at least 5x (stretch 10x)", "measured (wall, min of runs)"})
+		append(&sum, []string{"compile time, SQLite (3 files) total", fmt.tprintf("%.1fx", sq_r), "at least 5x", "measured"})
+		append(&sum, []string{fmt.tprintf("compile time, Lua (%.0f small files) total", nlua), fmt.tprintf("%.1fx wall, %.1fx net of start-up", lua_r, lua_net), "at least 5x", "measured; wall dominated by process start-up"})
 	}
 	if insn.rows != nil {
 		_, g := speed(insn.rows, "insns", "llrv", items(insn.rows, "insns"))
 		append(&sum, []string{"code quality, executed instructions", pct(g), "80% of -O1 (stretch 90%)", "proxy (qemu)"})
 	}
-	for c in ([]^Source{&u74, &p550}) {
+	cyc_sources := [2]^Source{&u74, &p550}
+	for ci in 0 ..< len(cyc_sources) {
+		c := cyc_sources[ci]
 		if c.rows != nil {
 			_, g := speed(c.rows, "cycles_overlapped", "llrv", items(c.rows, "cycles_overlapped"))
-			append(&sum, []string{fmt.tprintf("code quality, %s", common.result_text(c.rows, "config", "cpu", "")), pct(g), "80%", "estimate (llvm-mca)"})
+			append(&sum, []string{fmt.aprintf("code quality, %s", common.result_text(c.rows, "config", "cpu", "")), pct(g), "80%", "estimate (llvm-mca)"})
 		}
 	}
 	if board.rows != nil {
 		_, g := speed(board.rows, "ms_min", "llrv", items(board.rows, "ms_min"))
-		append(&sum, []string{"code quality, board", pct(g), "80%", "measured (wall, min of runs)"})
+		append(&sum, []string{fmt.aprintf("code quality, board (%s)", common.result_text(board.rows, "config", "board", "")), pct(g), "80%", "measured (wall, min of runs)"})
 	}
 	md_table({"quantity", "llrv", "goal", "kind"}, sum[:])
 
@@ -314,8 +334,9 @@ main :: proc() {
 	if board.rows != nil {
 		line("## Wall time on a board (measured)")
 		line("")
-		line("Board: %s (%s). %s interleaved runs per build, pinned to one core; speed from the minima.", common.result_text(board.rows, "config", "board", ""),
-			common.result_text(board.rows, "config", "info", ""), common.result_text(board.rows, "config", "runs", ""))
+		info := common.result_text(board.rows, "config", "info", "")
+		line("Board: %s%s. %s interleaved runs per build, pinned to one core; speed from the minima.", common.result_text(board.rows, "config", "board", ""),
+			fmt.tprintf(" (%s)", info) if info != "" else "", common.result_text(board.rows, "config", "runs", ""))
 		line("")
 		its := items(board.rows, "ms_min")
 		main_builds: [dynamic]string
@@ -379,10 +400,10 @@ main :: proc() {
 	// --- correctness and caveats ---
 	line("## Correctness")
 	line("")
-	line("`make report` runs `make test` first (unit tests, encoder and ELF checks, the program tests against clang -O1 with and without passes, SQLite `speedtest1 --verify`). Every benchmark's output is compared across all builds before it is counted:")
+	line("`make report` runs `make test` first (unit tests, encoder and ELF checks, the program tests against clang -O1 with and without passes, SQLite `speedtest1 --verify`). The benchmarks that run the programs compare every build's output with clang -O1's before counting it (the cycle estimates use the instruction-count runs):")
 	for s in sources {
-		if s.rows != nil {
-			line("- %s: %s", s.title, s.note if s.note != "" else "all builds printed the same output")
+		if s.rows != nil && s.checks {
+			line("- %s: %s", s.title, "FAILED: outputs differ between builds (see the tool's output)" if s.failed else "all builds printed the same output")
 		}
 	}
 	line("")

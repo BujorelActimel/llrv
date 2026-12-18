@@ -39,8 +39,11 @@ results_begin :: proc(name: string) -> Results {
 	return r
 }
 
+// Tabs and newlines in a value would break the row; they become spaces.
 result :: proc(r: ^Results, section, item, build, value: string) {
-	append(&r.rows, Result_Row{section, item, build, value})
+	v, _ := strings.replace_all(value, "\t", " ")
+	v, _ = strings.replace_all(v, "\n", " ")
+	append(&r.rows, Result_Row{section, item, build, v})
 }
 
 result_f :: proc(r: ^Results, section, item, build: string, value: f64) {
