@@ -41,7 +41,8 @@ main :: proc() {
 			failed("verify", f, r.stderr, 5, &fail)
 			continue
 		}
-		if r := common.run({llrv, f, "--keep-hints", "--verify", "--emit-ll", "-o", o}); !r.ok {
+		// -passes=: the parse and print alone (llrv runs its default preset otherwise)
+		if r := common.run({llrv, f, "-passes=", "--keep-hints", "--verify", "--emit-ll", "-o", o}); !r.ok {
 			failed("llrv", f, r.stderr, 5, &fail)
 			continue
 		}

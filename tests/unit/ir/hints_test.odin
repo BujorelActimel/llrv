@@ -1,5 +1,6 @@
 package ir_test
 
+import "core:strings"
 import "core:testing"
 
 import "../../../src/ir"
@@ -77,4 +78,19 @@ count_calls :: proc(f: ^ir.Function) -> int {
 		}
 	}
 	return n
+}
+
+// Hints survive --emit-ll: printed as branch weights, read back.
+@(test)
+hints_round_trip :: proc(t: ^testing.T) {
+	context.allocator = arena()
+	m := parse(HINTS)
+	text := ir.print_module(m)
+	testing.expect(t, strings.contains(text, "!prof !0"), text)
+	testing.expect(t, strings.contains(text, "!0 = !{!\"branch_weights\", i32 2000, i32 1}"), text)
+	again := parse(text)
+	h := hints_of(&again.funcs[0])
+	testing.expect_value(t, h[0], ir.Branch_Hint.Then)
+	testing.expect_value(t, h[1], ir.Branch_Hint.Else)
+	testing.expect_value(t, h[3], ir.Branch_Hint.None)
 }

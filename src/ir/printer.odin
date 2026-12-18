@@ -12,6 +12,7 @@ Printer :: struct {
 	b:     ^strings.Builder,
 	inums: []u32,
 	bnums: []u32,
+	weights_used: bool, // a branch hint was printed: print the weight nodes
 }
 
 print_module :: proc(m: ^Module) -> string {
@@ -42,6 +43,12 @@ print_module :: proc(m: ^Module) -> string {
 			strings.write_byte(b, '\n')
 			print_function(&pr, &g)
 		}
+	}
+	if pr.weights_used {
+		// branch hints (__builtin_expect) as LLVM's branch weights; the
+		// parser reads them back, so --emit-ll keeps the hints
+		strings.write_string(b, "\n!0 = !{!\"branch_weights\", i32 2000, i32 1}\n")
+		strings.write_string(b, "!1 = !{!\"branch_weights\", i32 1, i32 2000}\n")
 	}
 	return strings.to_string(sb)
 }
@@ -530,6 +537,12 @@ print_inst :: proc(pr: ^Printer, ii: u32) {
 		print_value(pr, inst.ops[1])
 		strings.write_string(b, ", label ")
 		print_value(pr, inst.ops[2])
+		// a hint as branch weights (the nodes are printed at the end)
+		switch Branch_Hint(inst.sub) {
+		case .Then: strings.write_string(b, ", !prof !0"); pr.weights_used = true
+		case .Else: strings.write_string(b, ", !prof !1"); pr.weights_used = true
+		case .None:
+		}
 	case .Switch:
 		cond := switch_cond(f, inst)
 		ct := vt(pr, cond)

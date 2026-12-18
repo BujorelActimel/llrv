@@ -69,7 +69,7 @@ $(B)/elf_replay_bench: $(wildcard bench/elf_replay/*.odin) $(OBJ_SRC)
 	@mkdir -p $(@D)
 	$(ODIN) build bench/elf_replay -out:$@ -o:speed $(FLAGS)
 
-test: test-unit test-obj test-emit test-data test-ll test-lua test-sqlite test-backend test-smoke
+test: test-unit test-obj test-emit test-data test-ll test-lua test-sqlite test-backend test-smoke roundtrip
 
 test-unit:
 	@mkdir -p $(B)

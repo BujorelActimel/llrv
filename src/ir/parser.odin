@@ -4,6 +4,9 @@ package ir
 // subset. This is the single gate for unsupported constructs: anything
 // outside the subset fails here with a source position.
 
+import "core:strconv"
+import "core:strings"
+
 EXPECTED_DATALAYOUT :: "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128"
 EXPECTED_TRIPLE_PREFIX :: "riscv64"
 
@@ -32,6 +35,10 @@ Parser :: struct {
 	expects:     [dynamic][2]Value,
 	// (function, instruction, attribute group) for call-site groups
 	call_groups: [dynamic][3]u32,
+	// conditional branches with a `!prof !N` attachment: (function,
+	// instruction, N); branch weight nodes: N -> (then weight, else weight)
+	prof_refs:   [dynamic][3]u32,
+	weights:     map[u32][2]i64,
 }
 
 parse_module :: proc(path: string, src: []u8, opts: Parse_Options = {}) -> ^Module {
@@ -74,7 +81,7 @@ parse_module :: proc(path: string, src: []u8, opts: Parse_Options = {}) -> ^Modu
 		case .Global:
 			parse_global(&p)
 		case .Meta, .Exclaim:
-			skip_line(&p)
+			parse_metadata_line(&p)
 		case:
 			fail(&p, p.tok.pos, "unexpected '%s' at top level", tok_text(&p))
 		}
@@ -865,6 +872,20 @@ parse_function :: proc(p: ^Parser, is_def: bool) {
 			case "unnamed_addr":       flags += {.Unnamed_Addr}
 			case "local_unnamed_addr": flags += {.Local_Unnamed_Addr}
 			case "nounwind":           fn_attrs += {.Nounwind}
+			// the attributes llrv's printer writes inline (and attribute
+			// groups hold); the round trip of --emit-ll needs them
+			case "noreturn":           fn_attrs += {.Noreturn}
+			case "returns_twice":      fn_attrs += {.Returns_Twice}
+			case "noinline":           fn_attrs += {.Noinline}
+			case "alwaysinline":       fn_attrs += {.Alwaysinline}
+			case "inlinehint":         fn_attrs += {.Inlinehint}
+			case "willreturn":         fn_attrs += {.Willreturn}
+			case "nosync":             fn_attrs += {.Nosync}
+			case "nofree":             fn_attrs += {.Nofree}
+			case "memory":
+				next(p)
+				fn_attrs += parse_memory_attr(p)
+				continue attr_loop
 			case "align":
 				next(p)
 				align = u32(expect_int(p))
@@ -1103,12 +1124,59 @@ parse_label :: proc(p: ^Parser) -> Value {
 }
 
 // Skips trailing ", !kind !N" metadata attachments.
-skip_attachments :: proc(p: ^Parser) {
+// Skips metadata attachments; returns N of a `!prof !N` among them, or
+// NO_INDEX.
+skip_attachments :: proc(p: ^Parser) -> u32 {
+	prof := NO_INDEX
 	for p.tok.kind == .Comma {
 		next(p)
+		is_prof := p.tok.kind == .Meta && tok_text(p) == "prof"
 		expect(p, .Meta, "metadata attachment")
+		if is_prof && p.tok.kind == .Meta {
+			if n, ok := strconv.parse_uint(tok_text(p)); ok {
+				prof = u32(n)
+			}
+		}
 		expect(p, .Meta, "metadata node")
 	}
+	return prof
+}
+
+// A top-level metadata line; `!N = !{!"branch_weights", i32 A, i32 B}` is
+// kept (two-way branch weights), everything else skipped.
+parse_metadata_line :: proc(p: ^Parser) {
+	start := int(p.tok.pos)
+	end := start
+	for end < len(p.src) && p.src[end] != '\n' {
+		end += 1
+	}
+	line := string(p.src[start:end])
+	if p.tok.kind == .Meta && strings.contains(line, "!\"branch_weights\"") {
+		if id, ok := strconv.parse_uint(tok_text(p)); ok {
+			ws: [2]i64
+			n := 0
+			rest := line
+			for n < 3 {
+				i := strings.index(rest, "i32 ")
+				if i < 0 {
+					break
+				}
+				rest = rest[i + 4:]
+				j := 0
+				for j < len(rest) && rest[j] >= '0' && rest[j] <= '9' {
+					j += 1
+				}
+				if n < 2 {
+					ws[n], _ = strconv.parse_i64(rest[:j])
+				}
+				n += 1
+			}
+			if n == 2 {
+				p.weights[u32(id)] = ws
+			}
+		}
+	}
+	skip_line(p)
 }
 
 parse_ordering :: proc(p: ^Parser) -> Ordering {
@@ -1403,8 +1471,9 @@ parse_instruction :: proc(p: ^Parser) {
 	case .Invalid, .Cond_Br:
 		unreachable()
 	}
+	prof := NO_INDEX
 	if op != .Load && op != .Store && op != .Alloca && op != .Phi && op != .Gep {
-		skip_attachments(p)
+		prof = skip_attachments(p)
 	}
 
 	if !emit {
@@ -1421,6 +1490,9 @@ parse_instruction :: proc(p: ^Parser) {
 		return
 	}
 	idx := append_inst(f, p.cur_block, inst)
+	if prof != NO_INDEX && inst.op == .Cond_Br {
+		append(&p.prof_refs, [3]u32{u32(len(m.funcs) - 1), idx, prof})
+	}
 	if group != NO_INDEX {
 		append(&p.call_groups, [3]u32{u32(len(m.funcs) - 1), idx, group})
 	}
@@ -1512,9 +1584,16 @@ parse_call :: proc(p: ^Parser, inst: ^Inst, pos: u32) -> (Value, bool, u32) {
 	}
 	expect(p, .RParen, "')'")
 	group := NO_INDEX
-	for p.tok.kind == .Attr_Ref {
-		group = u32(p.tok.ival)
-		next(p)
+	for {
+		if p.tok.kind == .Attr_Ref {
+			group = u32(p.tok.ival)
+			next(p)
+		} else if is_word(p, "returns_twice") {
+			inst.flags += {.Returns_Twice} // as llrv's printer writes it
+			next(p)
+		} else {
+			break
+		}
 	}
 	if fnty == Type_Id(NO_INDEX) {
 		fnty = func_type(m, ret, types[:], false)
@@ -1561,6 +1640,14 @@ finish_module :: proc(p: ^Parser) {
 				fail(p, g.ref_pos, "undefined attribute group #%d", g.attr_group)
 			}
 			g.fn_attrs += attrs
+		}
+	}
+	// branch weights to hints, where llvm.expect gave none
+	for r in p.prof_refs {
+		w, ok := p.weights[r[2]]
+		br := &m.funcs[r[0]].insts[r[1]]
+		if ok && br.sub == u8(Branch_Hint.None) && w[0] != w[1] {
+			br.sub = u8(Branch_Hint.Then if w[0] > w[1] else Branch_Hint.Else)
 		}
 	}
 	for cg in p.call_groups {
