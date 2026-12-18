@@ -34,9 +34,9 @@ SRC     := $(shell find src -name '*.odin')
 OBJ_SRC := $(wildcard src/obj/*.odin)
 RV_SRC  := $(wildcard src/target/rv64/*.odin)
 COMMON  := $(wildcard tools/common/*.odin)
-TOOLS   := link qemu smoke objtest emittest datatest lltest luatest sqlitetest roundtrip gencases elfbench compilebench insncount insnprof cycles board report
+TOOLS   := link qemu smoke objtest emittest datatest lltest luatest sqlitetest roundtrip gencases elfbench compilebench insncount insnprof cycles board report ablate
 
-.PHONY: all release debug tools test test-unit test-obj test-emit test-data test-ll test-lua test-sqlite test-backend test-smoke roundtrip bench-elf bench-compile bench-insns bench-cycles bench-board report report-log gencases clean
+.PHONY: all release debug tools test test-unit test-obj test-emit test-data test-ll test-lua test-sqlite test-backend test-smoke roundtrip bench-elf bench-compile bench-insns bench-cycles bench-board report report-log ablate gencases clean
 .SECONDEXPANSION:
 
 all: release
@@ -144,6 +144,11 @@ report: test $(REPORT_TOOLS) $(B)/llrv
 
 report-log: report
 	LLRV=$(B)/llrv REPORT_LOG=1 $(B)/tools/report > /dev/null
+
+# Pass study (tools/ablate): what each LLVM pass adds to mem2reg output,
+# compiled by llrv; executed instructions under qemu.
+ablate: test-lua test-sqlite $(B)/tools/ablate $(B)/llrv
+	LLRV=$(B)/llrv $(B)/tools/ablate $(PIPELINES)
 
 gencases: $(B)/tools/gencases
 	$(B)/tools/gencases
