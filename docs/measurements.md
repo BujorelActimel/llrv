@@ -475,3 +475,15 @@ Block layout (`6371794`, `layout.odin`): static jumps in Lua 3108 -> 2919 (LLVM'
 | **geomean** | **91.5 (90.2-91.6)** | **91.9 (91.0-92.1)** |
 
 Reading: +0.4 points in the geomean median, inside the overlapping ranges, but all six medians move the same way (if the pass changed nothing, that happens by chance with probability 1/64, assuming independent benchmarks). A small benefit, likely real, not large enough to quote on its own; the cost is 1.6-2.5% code size.
+
+## 2026-12-18: llrv's own mem2reg against LLVM's
+
+`src/opt/mem2reg.odin` (`0a37abf`), Braun et al. as decided on 2026-12-15; the decision's check:
+
+- Promotion: the same allocas as LLVM's mem2reg on all 36 corpus files (1555 left in both).
+- Phis: 15,465 against LLVM's 15,462. The 4 extra (2 functions) are loop-carried phis LLVM does not need because it turns `llvm.lifetime.start` into a store of undef (`removeIntrinsicUsers`), which kills the value at the top of each iteration; llrv drops lifetime markers at parse. One phi in sqlite3 LLVM keeps is removed (a dead phi cycle).
+- Correctness: `make test LLRV_FLAGS=-passes=mem2reg` passes on the raw census input (verifier after the pass, Lua scripts, `speedtest1 --verify` with clang -O1's hash).
+- Code quality: `LLRV_FLAGS=-passes=mem2reg make bench-insns` gives the same speed relative to clang -O1 as `LLVM_PREPASS=mem2reg` on every benchmark (geomean 93.4%; bintree 89.9, fib 97.2, mandel 111.5, sieve 91.5, strings 91.4, speedtest1 81.7%). The decision's quality condition (within about 1 point) holds.
+- Compile time, sqlite3.ll (release, min of 5, this Mac): the pass takes 69 ms; LLVM's PromotePass 47-51 ms wall (`opt -passes=mem2reg -time-passes`). So far the expected speed advantage does not hold. The pass creates 90,041 phis to keep 9,153 (80,888 removed as trivial): every read through a join block gets a phi first. Next step: create a phi only when the predecessors disagree or the lookup comes back to the block (a marker during the predecessor lookup), which keeps the algorithm and removes most of that work.
+
+Bugs found while comparing with LLVM, all fixed before the commit: user lists of phis were lost (`&map[key]` on a missing key does not insert in Odin), replaced phis did not pass their users on to the replacement (Braun's replaceBy), and `phi(x, undef)` was not folded as LLVM folds it.
