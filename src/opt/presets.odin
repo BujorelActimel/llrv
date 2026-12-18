@@ -11,10 +11,12 @@ Preset :: struct {
 }
 
 PRESETS := []Preset{
-	// the cheap core passes; mem2reg: 52% -> 93% of clang -O1 in executed
-	// instructions (docs/measurements.md, 2026-12-18)
-	{"fast", "mem2reg"},
-	{"default", "fast"},       // the 5x compile-time goal is judged on this one
+	// the cheap core passes (docs/measurements.md, 2026-12-18): mem2reg
+	// 52% -> 93% of clang -O1 in executed instructions, early-cse 93.5 -> 94.3%
+	{"fast", "mem2reg,early-cse"},
+	// inlining (threshold 40) and the cleanup after it: 94.3 -> 96.7%; the 5x
+	// compile-time goal is judged on this one
+	{"default", "fast,inline,globaldce,early-cse"},
 	{"aggressive", "default"}, // may exceed the compile-time goal; reported separately
 }
 

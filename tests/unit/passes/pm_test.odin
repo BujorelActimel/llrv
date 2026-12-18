@@ -129,7 +129,7 @@ pipeline_errors_and_presets :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(err, "unknown pass 'nope'"), err)
 	passes, err2 := opt.parse_pipeline(" default , t-count,,")
 	testing.expect_value(t, err2, "")
-	testing.expect_value(t, len(passes), 2) // default = fast = mem2reg, then t-count
+	testing.expect_value(t, len(passes), 6) // default = mem2reg, early-cse, inline, globaldce, early-cse; then t-count
 	empty, err3 := opt.parse_pipeline("")
 	testing.expect(t, len(empty) == 0 && err3 == "")
 }
