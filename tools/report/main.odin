@@ -234,25 +234,25 @@ main :: proc() {
 		nlua := num(comp.rows, "files", "lua", "")
 		lua_net := net(comp.rows, "lua", O1, nlua) / net(comp.rows, "lua", "llrv", nlua)
 		big_net := net(comp.rows, "sqlite3.ll", O1, 1) / net(comp.rows, "sqlite3.ll", "llrv", 1)
-		append(&sum, []string{"compile time, sqlite3.ll", fmt.tprintf("%.1fx faster than clang -O1 (%.1fx net of start-up)", o1 / l, big_net), "at least 5x (stretch 10x)", "measured (wall, min of runs)"})
-		append(&sum, []string{"compile time, SQLite (3 files) total", fmt.tprintf("%.1fx", sq_r), "at least 5x", "measured"})
-		append(&sum, []string{fmt.tprintf("compile time, Lua (%.0f small files) total", nlua), fmt.tprintf("%.1fx wall, %.1fx net of start-up", lua_r, lua_net), "at least 5x", "measured; wall dominated by process start-up"})
+		append(&sum, row("compile time, sqlite3.ll", fmt.tprintf("%.1fx faster than clang -O1 (%.1fx net of start-up)", o1 / l, big_net), "at least 5x (stretch 10x)", "measured (wall, min of runs)"))
+		append(&sum, row("compile time, SQLite (3 files) total", fmt.tprintf("%.1fx", sq_r), "at least 5x", "measured"))
+		append(&sum, row(fmt.tprintf("compile time, Lua (%.0f small files) total", nlua), fmt.tprintf("%.1fx wall, %.1fx net of start-up", lua_r, lua_net), "at least 5x", "measured; wall dominated by process start-up"))
 	}
 	if insn.rows != nil {
 		_, g := speed(insn.rows, "insns", "llrv", items(insn.rows, "insns"))
-		append(&sum, []string{"code quality, executed instructions", pct(g), "80% of -O1 (stretch 90%)", "proxy (qemu)"})
+		append(&sum, row("code quality, executed instructions", pct(g), "80% of -O1 (stretch 90%)", "proxy (qemu)"))
 	}
 	cyc_sources := [2]^Source{&u74, &p550}
 	for ci in 0 ..< len(cyc_sources) {
 		c := cyc_sources[ci]
 		if c.rows != nil {
 			_, g := speed(c.rows, "cycles_overlapped", "llrv", items(c.rows, "cycles_overlapped"))
-			append(&sum, []string{fmt.aprintf("code quality, %s", common.result_text(c.rows, "config", "cpu", "")), pct(g), "80%", "estimate (llvm-mca)"})
+			append(&sum, row(fmt.aprintf("code quality, %s", common.result_text(c.rows, "config", "cpu", "")), pct(g), "80%", "estimate (llvm-mca)"))
 		}
 	}
 	if board.rows != nil {
 		_, g := speed(board.rows, "ms_min", "llrv", items(board.rows, "ms_min"))
-		append(&sum, []string{fmt.aprintf("code quality, board (%s)", common.result_text(board.rows, "config", "board", "")), pct(g), "80%", "measured (wall, min of runs)"})
+		append(&sum, row(fmt.aprintf("code quality, board (%s)", common.result_text(board.rows, "config", "board", "")), pct(g), "80%", "measured (wall, min of runs)"))
 	}
 	md_table({"quantity", "llrv", "goal", "kind"}, sum[:])
 
@@ -473,6 +473,12 @@ ratio_table :: proc(rows: []Row, section: string, its, bs: []string, extra: stri
 	}
 	append(&body, g[:])
 	md_table(hdr[:], body[:])
+}
+
+// A table row on the heap: a []string{...} literal points into the stack
+// frame, so rows appended in a loop would all show the last iteration.
+row :: proc(cells: ..string) -> []string {
+	return slice.clone(cells)
 }
 
 spread_row :: proc(name: string, vals: []f64) -> []string {
