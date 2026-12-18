@@ -36,7 +36,7 @@ RV_SRC  := $(wildcard src/target/rv64/*.odin)
 COMMON  := $(wildcard tools/common/*.odin)
 TOOLS   := link qemu smoke objtest emittest datatest lltest luatest sqlitetest roundtrip gencases elfbench compilebench insncount insnprof cycles board
 
-.PHONY: all release debug tools test test-unit test-obj test-emit test-data test-ll test-lua test-sqlite test-smoke roundtrip bench-elf bench-compile bench-insns bench-cycles bench-board gencases clean
+.PHONY: all release debug tools test test-unit test-obj test-emit test-data test-ll test-lua test-sqlite test-backend test-smoke roundtrip bench-elf bench-compile bench-insns bench-cycles bench-board gencases clean
 .SECONDEXPANSION:
 
 all: release
@@ -69,7 +69,7 @@ $(B)/elf_replay_bench: $(wildcard bench/elf_replay/*.odin) $(OBJ_SRC)
 	@mkdir -p $(@D)
 	$(ODIN) build bench/elf_replay -out:$@ -o:speed $(FLAGS)
 
-test: test-unit test-obj test-emit test-data test-ll test-lua test-sqlite test-smoke
+test: test-unit test-obj test-emit test-data test-ll test-lua test-sqlite test-backend test-smoke
 
 test-unit:
 	@mkdir -p $(B)
@@ -95,6 +95,14 @@ test-lua: $(B)/tools/luatest $(B)/llrv-debug
 
 test-sqlite: $(B)/tools/sqlitetest $(B)/llrv-debug
 	LLRV=$(B)/llrv-debug $(B)/tools/sqlitetest
+
+# The program tests again with no middle-end passes (-passes=): llrv runs the
+# default preset otherwise, and the backend must stay correct on the
+# unoptimized IR too.
+test-backend: $(B)/tools/lltest $(B)/tools/luatest $(B)/tools/sqlitetest $(B)/llrv-debug
+	LLRV=$(B)/llrv-debug LLRV_FLAGS="-passes= $(LLRV_FLAGS)" $(B)/tools/lltest
+	LLRV=$(B)/llrv-debug LLRV_FLAGS="-passes= $(LLRV_FLAGS)" $(B)/tools/luatest
+	LLRV=$(B)/llrv-debug LLRV_FLAGS="-passes= $(LLRV_FLAGS)" $(B)/tools/sqlitetest
 
 test-smoke: $(B)/tools/smoke
 	$(B)/tools/smoke

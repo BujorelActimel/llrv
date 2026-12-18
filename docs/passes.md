@@ -79,7 +79,7 @@ Not there yet: removing a block, and removing or redirecting a CFG edge (simplif
 build/llrv-debug x.ll -passes=mypass --emit-ll -o out.ll
 ```
 
-- `-passes=a,b,c` runs passes and presets in order; `-list-passes` shows what is registered.
+- `-passes=a,b,c` runs passes and presets in order; `-list-passes` shows what is registered. Without `-passes`, llrv runs the `default` preset (today `fast` = `mem2reg`); `-passes=` runs none. `make test` runs the program tests both ways (`test-backend` is the run without passes).
 - The IR verifier runs after every pass in debug builds (`-verify-each` or `--verify` in release). A pass that breaks the IR stops the pipeline with its name.
 - `-print-after=mypass` / `-print-after-all` print the IR to stderr; the built-in `print` and `verify` passes do the same inside a pipeline (`-passes=a,print,b`).
 - `-pass-funcs=f1,f2` runs function passes only on those functions.

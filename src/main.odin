@@ -44,6 +44,7 @@ options:
 
 middle-end (docs/passes.md):
   -passes=<list>        run these passes / presets, comma-separated
+                        (default: the "default" preset; -passes= runs none)
   -list-passes          list the registered passes and presets
   -disable-pass=<list>  leave these passes out of the pipeline
   -verify-each          run the IR verifier after every pass (default in
@@ -88,6 +89,7 @@ main :: proc() {
 	input, output: string
 	emit_ll, emit_asm, timing := false, false, false
 	popts := opt.DEFAULT_OPTIONS
+	popts.pipeline = "default"
 	popts.verify_each = ODIN_DEBUG
 	pass_stats := false
 	cg_opts := rv64.Codegen_Options{check = ODIN_DEBUG}
