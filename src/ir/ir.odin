@@ -659,6 +659,55 @@ split_block :: proc(f: ^Function, at: u32) -> u32 {
 	return nb
 }
 
+// Removes block b and all its instructions from the layout. Its id stays
+// valid but unused (like a removed instruction). Phi entries naming b in
+// other blocks are the caller's job (phi_remove_incoming).
+remove_block :: proc(f: ^Function, b: u32) {
+	for ii := f.blocks[b].first; ii != NO_INDEX; {
+		next := f.nodes[ii].next
+		f.nodes[ii] = Inst_Node{NO_INDEX, NO_INDEX, NO_INDEX}
+		ii = next
+	}
+	blk := &f.blocks[b]
+	if blk.prev == NO_INDEX { f.first_block = blk.next } else { f.blocks[blk.prev].next = blk.next }
+	if blk.next == NO_INDEX { f.last_block = blk.prev } else { f.blocks[blk.next].prev = blk.prev }
+	blk^ = Block{NO_INDEX, NO_INDEX, NO_INDEX, NO_INDEX}
+}
+
+// Removes every entry of phi i whose incoming block is `from`; returns how
+// many it removed. The remaining entries keep their order.
+phi_remove_incoming :: proc(f: ^Function, i: u32, from: u32) -> u32 {
+	inst := &f.insts[i]
+	s := u32(inst.ops[0])
+	n := phi_count(inst)
+	blk := make_value(.Block, from)
+	k: u32
+	for j in 0 ..< n {
+		if f.extra[s + 2 * j + 1] != blk {
+			f.extra[s + 2 * k] = f.extra[s + 2 * j]
+			f.extra[s + 2 * k + 1] = f.extra[s + 2 * j + 1]
+			k += 1
+		}
+	}
+	inst.ops[1] = Value(k)
+	return n - k
+}
+
+// Adds an entry (value, block) to phi i. The entries move to the end of
+// f.extra (the old slots stay unused).
+phi_add_incoming :: proc(f: ^Function, i: u32, value: Value, block: u32) {
+	inst := f.insts[i]
+	s := u32(inst.ops[0])
+	n := phi_count(&inst)
+	start := u32(len(f.extra))
+	resize(&f.extra, int(start + 2 * n + 2)) // may move f.extra: copy after
+	copy(f.extra[start:start + 2 * n], f.extra[s:s + 2 * n])
+	f.extra[start + 2 * n] = value
+	f.extra[start + 2 * n + 1] = make_value(.Block, block)
+	f.insts[i].ops[0] = Value(start)
+	f.insts[i].ops[1] = Value(n + 1)
+}
+
 // Unlinks instruction i from its block. Its id stays valid but unused.
 remove_inst :: proc(f: ^Function, i: u32) {
 	n := f.nodes[i]
