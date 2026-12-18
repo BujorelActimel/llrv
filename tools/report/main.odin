@@ -7,9 +7,9 @@ package main
 //   compile.tsv        compile time, llrv phases, peak memory
 //   board.tsv          wall time on a RISC-V board, placement samples
 // A results file is used when it was measured at the current commit, or at
-// another clean commit with no change under src/ since (so a report-tool or
-// docs commit does not invalidate an hour of measurements); otherwise the
-// report says it was left out. Every ratio is computed here
+// a commit whose src/ matches the working tree's (so a report-tool or docs
+// change, committed or not, does not invalidate an hour of measurements);
+// otherwise the report says it was left out. Every ratio is computed here
 // from the raw numbers, relative to clang -O1 (100% = as fast as -O1).
 //
 // Output: build/report/report.md (printed too). With REPORT_LOG=1 the
@@ -130,8 +130,11 @@ load :: proc(name, title, commit: string) -> Source {
 	}
 	c := common.result_text(rows, "meta", "commit", "")
 	if c != commit {
-		clean := !strings.has_suffix(c, "+") && !strings.has_suffix(commit, "+")
-		same_src := clean && common.run({"git", "-C", common.root(), "diff", "--quiet", c, "HEAD", "--", "src"}).ok
+		// valid when measured with a clean src/ and nothing under src/ differs
+		// between that commit and the working tree now (docs or tool edits
+		// do not invalidate results)
+		measured_clean := !strings.has_suffix(c, "+")
+		same_src := measured_clean && common.run({"git", "-C", common.root(), "diff", "--quiet", c, "--", "src"}).ok
 		if !same_src {
 			s.note = fmt.aprintf("left out: measured at %s, and the compiler changed since (now %s)", c, commit)
 			return s
