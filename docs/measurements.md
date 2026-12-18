@@ -1011,3 +1011,18 @@ Load average around each benchmark (other users of a shared board show up here):
 - Executed instructions are a proxy: a load counts like an add.
 - The board numbers are from one board; a shared or virtualized board gives reference numbers only. Without placement samples, single-benchmark differences of a few percent can be code placement alone (docs/measurements.md, 2026-12-18).
 
+
+## 2026-12-18: branch hints through --emit-ll, bitcast and min/max, GVN measured with llrv's backend
+
+- Correction to the `ABLATE_BASE=llrv` entries above: their clang -O1 reference was clang -O1 run on llrv's output, not on the census input (fixed in `caa5742`), so their absolute percentages were about 5 points low ("llrv default" read 97-98% instead of 102%). The gains within a column were measured against that same reference and stand.
+- Branch hints now survive `--emit-ll` (`52766fc`, as `!prof` branch weights), and the IR round trip works again (`make roundtrip` had compared optimized output since the default preset began running mem2reg; it is now part of `make test`). Not the cause of the gap above (that was the reference), but every study through printed IR is now faithful.
+- The backend lowers `bitcast` and `llvm.smin/smax/umin/umax` (`57413af`), so the study can measure gvn and licm with llrv's backend. On top of llrv's default pipeline (executed instructions, llrv's own output 102.0% of clang -O1, sink-cmp applied to opt's output):
+
+| LLVM pass | gain, LLVM's backend | gain, llrv's backend | where llrv loses |
+|---|---|---|---|
+| gvn | +2.5 | **-3.2** | fib -7.4, mandel -5.8, sieve -2.6, bintree -2.3 (speedtest1 -0.1) |
+| licm | -0.2 | -2.1 | fib -8.3, speedtest1 -1.7, bintree -2.1 |
+| early-cse<memssa> | +2.1 | -0.5 | |
+| gvn + jump-threading | +2.9 | -2.8 | |
+
+- Reading: GVN would cost llrv 3.2 points, nearly all in luaV_execute: values kept in registers across the interpreter loop are spilled whole by llrv's allocator (a store at each definition, a load at each use, copies on the back edge), which is worse than the reloads they replaced. GVN is not built; the missing piece is live-range splitting within loops. The remaining loss of extra CSE (-0.5) is of the same kind plus a compare kept as a phi value (the trap flag).
