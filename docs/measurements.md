@@ -455,3 +455,23 @@ Block layout (`6371794`, `layout.odin`): static jumps in Lua 3108 -> 2919 (LLVM'
 
 - Block layout: +1.5 points in the geomean median; mandel's ranges do not overlap (+5), bintree, fib and speedtest1 gain about 1 point each, sieve and strings do not change. A measured benefit.
 - Copy propagation (B1, `-no-copyprop` for the last column): 0.2 points fewer executed instructions (93.2% without it), but no benefit on the P550; the medians are better without it (geomean +0.4, strings +2.3), inside overlapping ranges. Caveat: padding moves whole functions; deleting instructions also moves loops inside a function, which the samples do not randomize. Open: measure on the in-order U74, where fewer instructions should count more.
+
+## 2026-12-18: return duplication
+
+`retdup.odin` (`58988bd`, switch `-no-retdup`): before frame lowering, a block ending in `j R`, where R is a return block of at most 4 plain instructions, gets a copy of R; frame lowering then gives every copy its own epilogue. Same method as the block-layout entry above (5 placements, medians, clang -O1 times unchanged: fib 434 ms, speedtest1 1148 ms).
+
+- Static, Lua: jumps 2919 -> 2535, `ret` 1271 -> 1640, instructions 54,983 -> 56,335 (+2.5%). sqlite3.o `.text` 921,850 -> 936,678 bytes (+1.6%). Compile time unchanged within noise (sqlite3.ll about 209 ms total).
+- Correction of the motivation: LLVM's backend has 1191 `ret` in Lua, fewer than llrv even without this pass; its fewer jumps (1544) do not come from duplicating returns but from elsewhere (branch folding, general tail duplication), still to be found.
+- Executed instructions: 93.4% of -O1 before and after (bintree 89.7 -> 89.9, strings 91.1 -> 91.4, speedtest1 81.6 -> 81.7).
+
+| Megrez, median (range) | block layout | + return duplication |
+|---|---|---|
+| lua bintree | 89.2 (88.7-89.8) | 89.5 (89.5-90.1) |
+| lua fib | 95.3 (93.2-95.7) | 95.5 (94.1-95.9) |
+| lua mandel | 111.6 (108.7-112.3) | 112.5 (109.4-113.2) |
+| lua sieve | 97.3 (97.0-97.7) | 97.5 (97.3-97.6) |
+| lua strings | 81.0 (79.6-82.8) | 82.0 (81.9-83.6) |
+| speedtest1 | 77.2 (76.4-78.5) | 77.7 (77.5-78.0) |
+| **geomean** | **91.5 (90.2-91.6)** | **91.9 (91.0-92.1)** |
+
+Reading: +0.4 points in the geomean median, inside the overlapping ranges, but all six medians move the same way (if the pass changed nothing, that happens by chance with probability 1/64, assuming independent benchmarks). A small benefit, likely real, not large enough to quote on its own; the cost is 1.6-2.5% code size.
