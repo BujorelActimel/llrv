@@ -37,13 +37,15 @@ Pipeline :: struct {
 	name:  string, // shown in the table
 	group: string, // "single" (on mem2reg), "on cleanup", "full"
 	opt:   string, // opt -passes= argument
+	aa:    string, // opt -aa-pipeline= argument, "" for opt's default (with TBAA)
 }
 
 IC :: "instcombine<no-verify-fixpoint>"
 CLEANUP :: "mem2reg," + IC + ",simplifycfg"
 
-// Passes tried singly; fn = function pass, else a module-level pipeline
-// element as written.
+// Passes tried singly, as written in a pipeline. Module-level ones (marked
+// in MODULE_LEVEL) need the function passes before them wrapped in
+// function(...), or opt reads the whole string as a function pipeline.
 CANDIDATES := [][2]string{
 	{"instcombine", IC},
 	{"simplifycfg", "simplifycfg"},
@@ -71,18 +73,37 @@ CANDIDATES := [][2]string{
 	{"deadargelim", "deadargelim"},
 }
 
+MODULE_LEVEL := []string{"ipsccp", "inline", "function-attrs", "globalopt", "deadargelim"}
+
+// base followed by pass: plain when pass is a function pass, else with the
+// base wrapped in function(...).
+then :: proc(base, name, pass: string) -> string {
+	for m in MODULE_LEVEL {
+		if m == name {
+			return common.cat("function(", base, "),", pass)
+		}
+	}
+	return common.cat(base, ",", pass)
+}
+
 pipelines :: proc() -> []Pipeline {
 	out: [dynamic]Pipeline
-	append(&out, Pipeline{"mem2reg", "base", "mem2reg"})
+	append(&out, Pipeline{"mem2reg", "base", "mem2reg", ""})
 	for c in CANDIDATES {
-		append(&out, Pipeline{common.cat("+", c[0]), "single", common.cat("mem2reg,", c[1])})
+		append(&out, Pipeline{common.cat("+", c[0]), "single", then("mem2reg", c[0], c[1]), ""})
 	}
-	append(&out, Pipeline{"cleanup", "base", CLEANUP})
+	// what type-based alias analysis is worth to the passes that use it
+	append(&out, Pipeline{"+gvn (no TBAA)", "single", "mem2reg,gvn", "basic-aa"})
+	append(&out, Pipeline{"+early-cse<memssa> (no TBAA)", "single", "mem2reg,early-cse<memssa>", "basic-aa"})
+	append(&out, Pipeline{"cleanup", "base", CLEANUP, ""})
 	for c in CANDIDATES[2:] { // instcombine and simplifycfg are the base
-		append(&out, Pipeline{common.cat("cleanup +", c[0]), "on cleanup", common.cat(CLEANUP, ",", c[1])})
+		append(&out, Pipeline{common.cat("cleanup +", c[0]), "on cleanup", then(CLEANUP, c[0], c[1]), ""})
 	}
-	append(&out, Pipeline{"default<O1>", "full", "default<O1>"})
-	append(&out, Pipeline{"default<O2>", "full", "default<O2>"})
+	append(&out, Pipeline{"cleanup +gvn (no TBAA)", "on cleanup", common.cat(CLEANUP, ",gvn"), "basic-aa"})
+	// inlined code needs cleaning afterwards
+	append(&out, Pipeline{"cleanup +inline +cleanup", "on cleanup", common.cat("function(", CLEANUP, "),cgscc(inline),function(", IC, ",simplifycfg)"), ""})
+	append(&out, Pipeline{"default<O1>", "full", "default<O1>", ""})
+	append(&out, Pipeline{"default<O2>", "full", "default<O2>", ""})
 	return out[:]
 }
 
@@ -176,7 +197,13 @@ main :: proc() {
 		for lls, k in ([2][]string{lua_ll, sq_ll}) {
 			for ll in lls {
 				out := common.path(dir, common.cat(common.stem_of(ll), ".ll"))
-				r := common.run({opt, common.cat("-passes=", p.opt), "-S", ll, "-o", out})
+				cmd: [dynamic]string
+				append(&cmd, opt, common.cat("-passes=", p.opt))
+				if p.aa != "" {
+					append(&cmd, common.cat("-aa-pipeline=", p.aa))
+				}
+				append(&cmd, "-S", ll, "-o", out)
+				r := common.run(cmd[:])
 				if !r.ok {
 					fmt.eprintfln("ablate: %s: opt failed on %s: %s", p.name, ll, common.head(r.stderr, 2))
 					ok = false
@@ -233,6 +260,7 @@ main :: proc() {
 			}
 		}
 		common.result(&res, "pipeline", p.name, "opt", p.opt)
+		common.result(&res, "pipeline", p.name, "aa", p.aa)
 		common.result(&res, "pipeline", p.name, "group", p.group)
 		common.result(&res, "pipeline", p.name, "reject", m.reject)
 		common.result_i(&res, "ir_insts", p.name, "", m.ir_insts)
