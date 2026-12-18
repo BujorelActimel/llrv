@@ -4,19 +4,23 @@ package main
 // 7: "dynamic instruction counts can serve as a provisional, clearly
 // labelled proxy, never as a performance result").
 //
-// Builds Lua (the census corpus) and SQLite speedtest1 four times from the
-// same .ll files: with llrv, clang -O0, clang -O1 and clang -O2. Runs each
-// benchmark under qemu with the instruction-count plugin, checks that all
-// builds print the same output, and reports executed instructions and
-// "speed relative to -O1" = insns(-O1) / insns(x), with the geomean.
+// Builds Lua (the census corpus) and SQLite speedtest1 five times from the
+// same .ll files: with llrv (its default preset, so its own mem2reg),
+// clang -O0, -O1 and -O2, and "LLVM backend": the files through
+// `opt -passes=mem2reg`, then clang -O1 with its IR passes disabled, i.e.
+// LLVM's code generator on the same starting point llrv's backend gets.
+// Runs each benchmark under qemu with the instruction-count plugin, checks
+// that all builds print the same output, and reports executed instructions
+// and "speed relative to -O1" = insns(-O1) / insns(x), with the geomean.
+// Raw counts and the .text size of each build go to
+// build/results/insncount.tsv for tools/report.
 //
 // What the proxy ignores: instruction latencies, cache and memory effects,
 // branch prediction. A load counts like an add, so code that keeps every
 // value in memory looks better here than it will on the board.
 //
-// With LLVM_PREPASS set, a fourth build compiles the same prepass output
-// that llrv gets with LLVM's backend only (clang -O1 without its IR passes):
-// the difference to llrv is then the backend gap alone.
+// LLVM_PREPASS (an opt pipeline) still changes llrv's input, for tests of
+// the backend on other input; the LLVM backend build always uses mem2reg.
 //
 // Usage: insncount [benchmark...]   (default: all; run through `make bench-insns`)
 // Env:   LLRV (default build/llrv), LLRV_FLAGS, LLVM_PREPASS, CLANG
@@ -34,7 +38,7 @@ Variant :: enum {
 	Clang_O0,
 	Clang_O1,
 	Clang_O2,
-	Llvm_Backend, // only with LLVM_PREPASS
+	Llvm_Backend, // opt -passes=mem2reg, then clang -O1 without IR passes
 }
 
 VARIANT_NAMES := [Variant]string{.Llrv = "llrv", .Clang_O0 = "clang -O0", .Clang_O1 = "clang -O1", .Clang_O2 = "clang -O2", .Llvm_Backend = "LLVM backend"}
@@ -53,17 +57,15 @@ main :: proc() {
 	}
 	out := common.repo("build", "insncount")
 	exes: [Variant][2]string
-	prepass := common.env("LLVM_PREPASS", "") != ""
-	variants: [dynamic]Variant
-	append(&variants, Variant.Llrv, Variant.Clang_O0, Variant.Clang_O1, Variant.Clang_O2)
-	if prepass {
-		append(&variants, Variant.Llvm_Backend) // after .Llrv, which writes the prepass files
-	}
+	variants := []Variant{.Llrv, .Clang_O0, .Clang_O1, .Clang_O2, .Llvm_Backend}
+	be_input := common.repo("build", "insncount", "be_input")
+	common.mkdir(be_input)
+	res := common.results_begin("insncount")
 
 	for v in variants {
 		dir := common.path(out, fmt.aprintf("%v", v))
 		common.mkdir(dir)
-		compile :: proc(v: Variant, llrv, ll, o: string) {
+		compile :: proc(v: Variant, llrv, ll, o, be_input: string) {
 			if v == .Llrv {
 				r := common.run(common.llrv_cmd(llrv, ll, o))
 				if !r.ok {
@@ -75,7 +77,8 @@ main :: proc() {
 			append(&cmd, common.clang())
 			append(&cmd, ..common.CORPUS_FLAGS)
 			if v == .Llvm_Backend {
-				pre := common.repo("build", "prepass", common.cat(common.stem_of(ll), ".ll"))
+				pre := common.path(be_input, common.cat(common.stem_of(ll), ".ll"))
+				common.must(common.env("OPT", "opt"), "-passes=mem2reg", "-S", ll, "-o", pre)
 				append(&cmd, "-O1", "-Xclang", "-disable-llvm-passes", "-c", pre, "-o", o)
 			} else {
 				opt := "-O0" if v == .Clang_O0 else "-O2" if v == .Clang_O2 else "-O1"
@@ -86,16 +89,22 @@ main :: proc() {
 		lua_objs: [dynamic]string
 		for ll in common.find_files(common.path(corpus, "lua", "ll"), ".ll") {
 			o := common.path(dir, common.cat(common.stem_of(ll), ".o"))
-			compile(v, llrv, ll, o)
+			compile(v, llrv, ll, o, be_input)
 			append(&lua_objs, o)
 		}
+		text: i64
+		for o in lua_objs {
+			text += common.elf_text_bytes(o)
+		}
+		common.result_i(&res, "text_bytes", "lua", VARIANT_NAMES[v], text)
 		exes[v][0] = common.path(dir, "lua")
 		common.link(exes[v][0], lua_objs[:])
 		sq: [2]string
 		for name, k in ([]string{"sqlite3", "speedtest1"}) {
 			sq[k] = common.path(dir, common.cat(name, ".o"))
-			compile(v, llrv, common.path(corpus, "sqlite", "ll", common.cat(name, ".ll")), sq[k])
+			compile(v, llrv, common.path(corpus, "sqlite", "ll", common.cat(name, ".ll")), sq[k], be_input)
 		}
+		common.result_i(&res, "text_bytes", "sqlite", VARIANT_NAMES[v], common.elf_text_bytes(sq[0]) + common.elf_text_bytes(sq[1]))
 		exes[v][1] = common.path(dir, "speedtest1")
 		common.link(exes[v][1], sq[:])
 	}
@@ -111,11 +120,8 @@ main :: proc() {
 
 	only := os.args[1:]
 	fmt.println("dynamic instruction counts under qemu: a PROXY, not a performance measurement")
-	fmt.printf("%-16s %15s %15s %15s %15s %10s %10s %10s", "benchmark", "clang -O1", "clang -O0", "clang -O2", "llrv", "-O0 vs O1", "-O2 vs O1", "llrv vs O1")
-	if prepass {
-		fmt.printf(" %15s %10s %10s", "LLVM backend", "be vs O1", "llrv vs be")
-	}
-	fmt.println()
+	fmt.printfln("%-16s %15s %15s %15s %15s %10s %10s %10s %15s %10s %10s", "benchmark", "clang -O1", "clang -O0", "clang -O2", "llrv", "-O0 vs O1", "-O2 vs O1", "llrv vs O1",
+		"LLVM backend", "be vs O1", "llrv vs be")
 	log_o0, log_o2, log_llrv, log_be, log_lb: f64
 	n := 0
 	fail := false
@@ -136,8 +142,12 @@ main :: proc() {
 		}
 		if !same {
 			fmt.printfln("%-16s FAIL: outputs differ between builds or no count (%v)", b.name, counts)
+			common.result(&res, "fail", b.name, "", "outputs differ")
 			fail = true
 			continue
+		}
+		for v in variants {
+			common.result_i(&res, "insns", b.name, VARIANT_NAMES[v], counts[v])
 		}
 		r0 := f64(counts[.Clang_O1]) / f64(counts[.Clang_O0])
 		r2 := f64(counts[.Clang_O1]) / f64(counts[.Clang_O2])
@@ -147,27 +157,20 @@ main :: proc() {
 		log_o0 += math.ln(r0)
 		log_o2 += math.ln(r2)
 		log_llrv += math.ln(rl)
-		if prepass {
-			rb := f64(counts[.Clang_O1]) / f64(counts[.Llvm_Backend])
-			rlb := f64(counts[.Llvm_Backend]) / f64(counts[.Llrv])
-			fmt.printf(" %15s %10s %10s", group(counts[.Llvm_Backend]), pct(rb), pct(rlb))
-			log_be += math.ln(rb)
-			log_lb += math.ln(rlb)
-		}
-		fmt.println()
+		rb := f64(counts[.Clang_O1]) / f64(counts[.Llvm_Backend])
+		rlb := f64(counts[.Llvm_Backend]) / f64(counts[.Llrv])
+		fmt.printfln(" %15s %10s %10s", group(counts[.Llvm_Backend]), pct(rb), pct(rlb))
+		log_be += math.ln(rb)
+		log_lb += math.ln(rlb)
 		n += 1
 	}
 	if n > 0 {
-		fmt.printf("%-16s %15s %15s %15s %15s %10s %10s %10s", "geomean", "", "", "", "", pct(math.exp(log_o0 / f64(n))), pct(math.exp(log_o2 / f64(n))), pct(math.exp(log_llrv / f64(n))))
-		if prepass {
-			fmt.printf(" %15s %10s %10s", "", pct(math.exp(log_be / f64(n))), pct(math.exp(log_lb / f64(n))))
-		}
-		fmt.println()
+		fmt.printfln("%-16s %15s %15s %15s %15s %10s %10s %10s %15s %10s %10s", "geomean", "", "", "", "", pct(math.exp(log_o0 / f64(n))), pct(math.exp(log_o2 / f64(n))), pct(math.exp(log_llrv / f64(n))),
+			"", pct(math.exp(log_be / f64(n))), pct(math.exp(log_lb / f64(n))))
 	}
 	fmt.println("(\"vs O1\" = insns(clang -O1) / insns(x): 100% means as few instructions as -O1)")
-	if prepass {
-		fmt.println("(\"LLVM backend\" = the same prepass input through clang -O1 without IR passes; \"llrv vs be\" = insns(LLVM backend) / insns(llrv))")
-	}
+	fmt.println("(\"LLVM backend\" = opt -passes=mem2reg, then clang -O1 without IR passes; \"llrv vs be\" = insns(LLVM backend) / insns(llrv))")
+	common.results_write(&res)
 	os.exit(1 if fail else 0)
 }
 
