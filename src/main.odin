@@ -46,6 +46,10 @@ options:
   -no-isel-dce    isel: emit pure instructions whose result nothing uses
   -no-edge-eq     isel: phi copies of a constant that the edge's eq/ne compare
                   proves equal to a register stay li (no register reuse)
+  -no-gep-fold    isel: GEPs with a variable index add their constant offset
+                  in a register, not in the loads and stores that use them,
+                  and constant GEPs used only in other blocks stay in a
+                  register, not recomputed where they are used
 
 middle-end (docs/passes.md):
   -passes=<list>        run these passes / presets, comma-separated
@@ -151,6 +155,7 @@ main :: proc() {
 		case "-no-const-divmul": cg_opts.no_const_divmul = true
 		case "-no-isel-dce":     cg_opts.no_isel_dce = true
 		case "-no-edge-eq":      cg_opts.no_edge_eq = true
+		case "-no-gep-fold":     cg_opts.no_gep_fold = true
 		case "-h", "--help":
 			fmt.print(USAGE)
 			return

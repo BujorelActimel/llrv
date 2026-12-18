@@ -34,6 +34,7 @@ Codegen :: struct {
 	no_const_divmul: bool, // isel: div / rem / mul by constants stay div / rem / mul
 	no_isel_dce: bool, // isel: emit instructions whose result nothing uses
 	no_edge_eq: bool, // isel: phi copies keep constants an edge's compare proves equal
+	no_gep_fold: bool, // isel: no GEP offsets folded into loads / stores, no GEPs sunk to their uses
 }
 
 Codegen_Phase :: enum {
@@ -75,6 +76,7 @@ Codegen_Options :: struct {
 	no_const_divmul: bool, // isel: keep div / rem / mul by constants
 	no_isel_dce:     bool, // isel: emit dead pure instructions
 	no_edge_eq:      bool, // isel: no register reuse for constants proven on an edge
+	no_gep_fold:     bool, // isel: no GEP offset folding or sinking
 }
 
 Codegen_Result :: struct {
@@ -105,7 +107,7 @@ compile_module :: proc(m: ^ir.Module, opts: Codegen_Options = {}) -> Codegen_Res
 	o.file_name = base_name(m.source_filename if m.source_filename != "" else m.path)
 	o.sections = make([dynamic]obj.Section, context.allocator)
 	o.symbols = make([dynamic]obj.Symbol, context.allocator)
-	cg := Codegen{m = m, o = o, alloc = context.allocator, no_thread = opts.no_thread, no_const_divmul = opts.no_const_divmul, no_isel_dce = opts.no_isel_dce, no_edge_eq = opts.no_edge_eq}
+	cg := Codegen{m = m, o = o, alloc = context.allocator, no_thread = opts.no_thread, no_const_divmul = opts.no_const_divmul, no_isel_dce = opts.no_isel_dce, no_edge_eq = opts.no_edge_eq, no_gep_fold = opts.no_gep_fold}
 	cg.e = Emitter{o = o, text = obj.add_section(o, ".text", .Text, 4), alloc = context.allocator}
 	cg.e.fixups = make([dynamic]Fixup, cg.alloc)
 	cg.libcalls = make(map[string]obj.Symbol_Id, cg.alloc)

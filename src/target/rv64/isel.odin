@@ -42,6 +42,15 @@ Isel :: struct {
 	// From analyze_uses:
 	addr_only:  []bool, // alloca / constant GEP used only as a load/store address
 	gep_off:    []i64,  // constant offset of a GEP candidate
+	// A GEP with a variable index whose every use is a load or store
+	// address: its register holds the address minus gep_resid, which the
+	// loads and stores add as their immediate (fold_gep_offsets).
+	gep_folded: []bool,
+	gep_resid:  []i64,
+	// A constant GEP whose every use is in another block (and not a phi):
+	// recomputed from its base where it is used, not kept in a register
+	// (sink_geps).
+	gep_sunk:   []bool,
 	fused_cmp:  []bool, // icmp used only by its block's conditional branch
 	// A fused `icmp eq/ne (zext/sext i1 %x), 0` branches on %x instead:
 	// fold_to[icmp] = %x (an icmp itself fused, or a value tested against
@@ -77,6 +86,9 @@ analyze_uses :: proc(s: ^Isel) {
 	n := len(f.insts)
 	s.addr_only = make([]bool, n, context.temp_allocator)
 	s.gep_off = make([]i64, n, context.temp_allocator)
+	s.gep_folded = make([]bool, n, context.temp_allocator)
+	s.gep_resid = make([]i64, n, context.temp_allocator)
+	s.gep_sunk = make([]bool, n, context.temp_allocator)
 	s.fused_cmp = make([]bool, n, context.temp_allocator)
 	s.alloca_obj = make([]u32, n, context.temp_allocator)
 	s.fold_to = make([]ir.Value, n, context.temp_allocator)
@@ -368,7 +380,26 @@ analyze_uses :: proc(s: ^Isel) {
 		}
 	}
 
-	// addr_only can only become false; iterate until stable
+	// Variable-index GEPs used only as load / store addresses keep their
+	// constant part out of the register (fold_gep_offsets).
+	if !s.cg.no_gep_fold {
+		for bi := f.first_block; bi != ir.NO_INDEX; bi = f.blocks[bi].next {
+			for ii := f.blocks[bi].first; ii != ir.NO_INDEX; ii = f.nodes[ii].next {
+				if f.insts[ii].op == .Gep && !s.skip[ii] && !s.addr_only[ii] && count[ii] > 0 {
+					s.gep_folded[ii] = true
+				}
+			}
+		}
+		for u in uses {
+			if s.gep_folded[u.def] && u.role != .Load_Ptr && u.role != .Store_Ptr {
+				s.gep_folded[u.def] = false
+			}
+		}
+	}
+
+	// addr_only can only become false; iterate until stable. A constant GEP
+	// that is the base of a folded GEP stays addr_only: its offset joins
+	// the folded GEP's residual offset.
 	for changed := true; changed; {
 		changed = false
 		for u in uses {
@@ -376,14 +407,99 @@ analyze_uses :: proc(s: ^Isel) {
 				continue
 			}
 			ok := u.role == .Load_Ptr || u.role == .Store_Ptr ||
-				(u.role == .Gep_Base && f.insts[u.user].op == .Gep && s.addr_only[u.user])
+				(u.role == .Gep_Base && f.insts[u.user].op == .Gep &&
+					(s.addr_only[u.user] || (s.gep_folded[u.user] && f.insts[u.def].op == .Gep)))
 			if !ok {
 				s.addr_only[u.def] = false
 				changed = true
 			}
 		}
 	}
+	// Constant GEPs used only in other blocks (sink_geps): LICM hoists
+	// address computations out of loops, and the register that keeps them
+	// across the loop costs more than an addi, or nothing in an address.
+	if !s.cg.no_gep_fold {
+		for bi := f.first_block; bi != ir.NO_INDEX; bi = f.blocks[bi].next {
+			for ii := f.blocks[bi].first; ii != ir.NO_INDEX; ii = f.nodes[ii].next {
+				if f.insts[ii].op == .Gep && !s.skip[ii] && !s.addr_only[ii] && count[ii] > 0 {
+					if _, ok := gep_const_offset(s, &f.insts[ii]); ok {
+						s.gep_sunk[ii] = true
+					}
+				}
+			}
+		}
+		for u in uses {
+			if s.gep_sunk[u.def] && (f.insts[u.user].op == .Phi || f.nodes[u.user].block == f.nodes[u.def].block) {
+				s.gep_sunk[u.def] = false
+			}
+		}
+		for i in 0 ..< n {
+			if s.gep_sunk[i] {
+				s.gep_off[i], _ = gep_const_offset(s, &f.insts[i])
+			}
+		}
+	}
+	fold_gep_offsets(s)
 	_ = m
+}
+
+// Residual offsets of folded GEPs: the GEP's own constant part plus the
+// offsets of the constant GEPs below it that are addr_only (never
+// materialized), so `ld x, 0x20(t)` with t = cl + 8 * i in place of an
+// `addi` for cl->upvals kept in a register (or spilled) across the loop
+// that LICM hoisted it out of. LLVM's CodeGenPrepare sinks such address
+// computations into the memory operations' addressing modes.
+@(private)
+fold_gep_offsets :: proc(s: ^Isel) {
+	f := s.f
+	for bi := f.first_block; bi != ir.NO_INDEX; bi = f.blocks[bi].next {
+		for ii := f.blocks[bi].first; ii != ir.NO_INDEX; ii = f.nodes[ii].next {
+			if !s.gep_folded[ii] {
+				continue
+			}
+			_, off := gep_root(s, f.insts[ii].ops[0])
+			s.gep_resid[ii] = off + gep_own_offset(s, &f.insts[ii])
+		}
+	}
+}
+
+// The value below a chain of addr_only constant GEPs and their summed
+// offset.
+@(private)
+gep_root :: proc(s: ^Isel, v: ir.Value) -> (ir.Value, i64) {
+	v := v
+	off: i64
+	for ir.value_tag(v) == .Inst {
+		x := ir.value_index(v)
+		if !(s.addr_only[x] || s.gep_sunk[x]) || s.f.insts[x].op != .Gep {
+			break
+		}
+		off += s.gep_off[x]
+		v = s.f.insts[x].ops[0]
+	}
+	return v, off
+}
+
+// The constant part of a GEP's offset (its constant indices).
+@(private)
+gep_own_offset :: proc(s: ^Isel, inst: ^ir.Inst) -> i64 {
+	m := s.m
+	src := inst.type
+	off: i64
+	if k, ok := const_int_of(s, inst.ops[1]); ok {
+		off += k * i64(m.types[src].size)
+	}
+	if inst.ops[2] != ir.NONE {
+		sty := m.types[src]
+		k, ok := const_int_of(s, inst.ops[2])
+		if ok {
+			#partial switch sty.kind {
+			case .Struct: off += i64(ir.field_offset(m, src, int(k)))
+			case .Array:  off += k * i64(m.types[sty.elem].size)
+			}
+		}
+	}
+	return off
 }
 
 // Dead code elimination in isel: a pure instruction whose result no
@@ -511,6 +627,14 @@ address :: proc(s: ^Isel, v: ir.Value) -> Addr {
 				return Addr{frame = true, obj = s.alloca_obj[ii]}
 			}
 			a := address(s, inst.ops[0])
+			a.off += s.gep_off[ii]
+			return a
+		}
+		if s.gep_folded[ii] {
+			return Addr{base = use(s, v), off = s.gep_resid[ii]}
+		}
+		if s.gep_sunk[ii] {
+			a := address(s, s.f.insts[ii].ops[0])
 			a.off += s.gep_off[ii]
 			return a
 		}
@@ -645,6 +769,16 @@ isel_fail :: proc(s: ^Isel, format: string, args: ..any) -> ! {
 // other constants and global addresses are materialized once per block.
 use :: proc(s: ^Isel, v: ir.Value) -> Reg {
 	tag := ir.value_tag(v)
+	if tag == .Inst && s.gep_sunk[ir.value_index(v)] {
+		// recomputed in each block that uses it
+		if r, ok := s.cache[v]; ok {
+			return r
+		}
+		ii := ir.value_index(v)
+		r := add_const(s, use(s, s.f.insts[ii].ops[0]), s.gep_off[ii])
+		s.cache[v] = r
+		return r
+	}
 	if tag != .Const && tag != .Global {
 		return use_uncached(s, v)
 	}
@@ -2496,12 +2630,24 @@ const_int_of :: proc(s: ^Isel, v: ir.Value) -> (i64, bool) {
 // as GEP requires.
 @(private)
 select_gep :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
-	if s.addr_only[ii] {
-		return // folded into the loads and stores that use it
+	if s.addr_only[ii] || s.gep_sunk[ii] {
+		return // folded into the loads and stores that use it, or sunk
 	}
 	m := s.m
 	src := inst.type
-	addr := use(s, inst.ops[0])
+	addr: Reg
+	if s.gep_folded[ii] {
+		// from below the addr_only constant GEPs; the offset is in gep_resid
+		root, _ := gep_root(s, inst.ops[0])
+		if ir.value_tag(root) == .Inst && s.addr_only[ir.value_index(root)] {
+			addr = new_vreg(s.mf, .Int) // an addr_only alloca: its address
+			push(s.mf, mk_frame(mk_i(.Addi, addr, NO_REG, 0), s.alloca_obj[ir.value_index(root)]))
+		} else {
+			addr = use(s, root)
+		}
+	} else {
+		addr = use(s, inst.ops[0])
+	}
 	off: i64
 	steps := [2]struct {
 		idx:  ir.Value,
@@ -2543,6 +2689,10 @@ select_gep :: proc(s: ^Isel, ii: u32, inst: ^ir.Inst) {
 		d := new_vreg(s.mf, .Int)
 		push(s.mf, mk_r(.Add, d, addr, scaled))
 		addr = d
+	}
+	if s.gep_folded[ii] {
+		push(s.mf, mk_mv(s.vreg_of[ii], addr)) // + gep_resid in each use
+		return
 	}
 	push(s.mf, mk_mv(s.vreg_of[ii], add_const(s, addr, off)))
 }

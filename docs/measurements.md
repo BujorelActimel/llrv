@@ -1041,3 +1041,20 @@ Load average around each benchmark (other users of a shared board show up here):
 | + licm | 99.9% | -2.3 | -2.1 |
 
 - Reading: GVN and MemorySSA EarlyCSE now pay with llrv's backend, so a GVN pass in llrv is worth building. LICM still loses; its cause is not yet known (next investigation).
+
+## 2026-12-19: GEP offsets folded into loads and stores, constant GEPs sunk to their uses
+
+- Where LICM lost (luaV_execute, fib): it hoists `cl->upvals` (`getelementptr %LClosure, %cl, 0, 6`) out of each handler loop, five copies, each kept in a spill slot (five stores per call, a reload in each handler) where the handler used to compute one `addi`. LLVM's own backend undoes this in CodeGenPrepare, which sinks address computations into the memory operations' addressing modes. Two isel changes do the same (`-no-gep-fold` turns both off):
+  - a GEP with a variable index whose every use is a load or store address keeps its constant part, and that of the constant GEPs below it, out of the register: `add t, cl, 8*i; ld x, 0x20(t)`, and the hoisted GEP is never materialized;
+  - a constant GEP whose every use is in another block (not a phi) is recomputed where it is used, or folded into the address.
+- Pass study (same command and base as the previous entry):
+
+| pipeline | llrv's backend | gain | after dce/edge-eq only |
+|---|---|---|---|
+| llrv default | 102.4% | | 102.3% |
+| + gvn | 103.0% | +0.6 | +0.7 |
+| + early-cse<memssa> | 102.9% | +0.5 | +0.5 |
+| + licm | 101.5% | **-0.9** | -2.3 (folding alone: -1.1) |
+
+- Compile time of sqlite3.ll unchanged within noise (min of 5, 649 vs 650 ms with the three isel switches off; the M1 Pro was slower than usual during this run); the object is 0.16% smaller.
+- What remains of LICM's loss: `cl` now lives through the interpreter loop (handlers address through it directly) and loses its callee-saved register on function entry. That is register pressure from hoisting, which an llrv LICM can avoid by not hoisting address computations isel folds anyway.
