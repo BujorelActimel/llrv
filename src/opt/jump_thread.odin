@@ -264,11 +264,7 @@ jump_thread :: proc(ctx: ^Pass_Context, m: ^ir.Module, f: ^ir.Function) -> (chan
 				continue
 			}
 			simple := bypassable(&s, b)
-			// switches only by bypass (their cleanup-dest blocks are phis and
-			// the switch); copying a switch block with other instructions
-			// broke SSA in one SQLite function (resolveExprStep), not yet
-			// understood: left out until it is
-			if !simple && (term_op == .Switch || !copyable(f, b)) {
+			if !simple && !copyable(f, b) {
 				continue
 			}
 			t := f.blocks[b].last
@@ -519,10 +515,8 @@ copy_for :: proc(s: ^JT, b, p, target: u32, c: ir.Value, outcome: bool, demoted:
 @(private = "file")
 repair_uses :: proc(s: ^JT, demoted: []Demoted, home: []u32, slot_of: ^map[u32]u32) {
 	f := s.f
-	is_slot := make(map[u32]bool, len(demoted), context.temp_allocator)
 	home_of := make(map[u32]u32, len(demoted), context.temp_allocator)
 	for d, i in demoted {
-		is_slot[d.slot] = true
 		home_of[d.value] = home[i]
 	}
 	load_of :: proc(f: ^ir.Function, slot: u32, v: u32, before: u32) -> ir.Value {
@@ -533,9 +527,8 @@ repair_uses :: proc(s: ^JT, demoted: []Demoted, home: []u32, slot_of: ^map[u32]u
 	for bi := f.first_block; bi != ir.NO_INDEX; bi = f.blocks[bi].next {
 		for ii := f.blocks[bi].first; ii != ir.NO_INDEX; ii = f.nodes[ii].next {
 			inst := &f.insts[ii]
-			if inst.op == .Store && ir.value_tag(inst.ops[1]) == .Inst && is_slot[ir.value_index(inst.ops[1])] {
-				continue // a store into a slot
-			}
+			// stores into slots are repaired like any user: a copy may store a
+			// value of another copied block (through a phi), which needs a load
 			if inst.op == .Phi {
 				for k in 0 ..< ir.phi_count(inst) {
 					v := ir.phi_value(f, &f.insts[ii], k)
