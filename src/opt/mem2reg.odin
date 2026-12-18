@@ -34,6 +34,8 @@ package opt
 // unreachable blocks become undef and their stores are removed, as LLVM
 // does with poison (llrv has no poison).
 
+import "core:mem"
+
 import "../ir"
 
 @(init)
@@ -53,32 +55,69 @@ M2r :: struct {
 	dt_built:   bool,
 	var_of:     []u32,        // alloca instruction -> variable, NO_VAR if not promoted
 	var_type:   [dynamic]ir.Type_Id,
-	defs:       map[u64]ir.Value, // (block << 32 | var) -> current value at the end of (or so far in) the block
+	// current value of a variable at the end of (or so far in) a block:
+	// dense (block * nvars + var, NONE if unknown) when that fits in
+	// DENSE_DEFS_MAX entries, else a map keyed by block << 32 | var
+	defs_dense: []ir.Value,
+	defs_map:   map[u64]ir.Value,
+	nvars:      u32,
 	sealed:     []bool,
 	filled:     []u32,        // reachable predecessor edges filled, per block
 	live_preds: []u32,        // reachable predecessor edges, per block
 	incomplete: [][dynamic][2]u32, // per block: (var, phi) waiting for the block to be sealed
 	repl:       ir.Replacements,
 	phi_users:  map[u32][dynamic]u32, // phi created here -> phis created here that use it
-	phi_var:    map[u32]u32,          // phi created here -> its variable
+	phi_var:    [dynamic]u32,         // per instruction: the variable of a phi created here, else NO_VAR
+	phis:       [dynamic]u32,         // the phis created here
 	phis_added: i64,
 	phis_trivial: i64,
 	phis_dead:  i64,
 }
 
+// Dense defs up to 4M entries (16 MB); the largest corpus functions fit.
 @(private = "file")
-def_key :: #force_inline proc(b, v: u32) -> u64 {
-	return u64(b) << 32 | u64(v)
+DENSE_DEFS_MAX :: 4 << 20
+
+@(private = "file")
+write_var :: #force_inline proc(s: ^M2r, v, b: u32, val: ir.Value) {
+	if s.defs_dense != nil {
+		s.defs_dense[b * s.nvars + v] = val
+	} else {
+		s.defs_map[u64(b) << 32 | u64(v)] = val
+	}
+}
+
+// The recorded value of v in b, NONE if there is none.
+@(private = "file")
+get_def :: #force_inline proc(s: ^M2r, v, b: u32) -> ir.Value {
+	if s.defs_dense != nil {
+		return s.defs_dense[b * s.nvars + v]
+	}
+	return s.defs_map[u64(b) << 32 | u64(v)] or_else ir.NONE
 }
 
 @(private = "file")
-write_var :: proc(s: ^M2r, v, b: u32, val: ir.Value) {
-	s.defs[def_key(b, v)] = val
+is_our_phi :: #force_inline proc(s: ^M2r, val: ir.Value) -> bool {
+	return ir.value_tag(val) == .Inst && int(ir.value_index(val)) < len(s.phi_var) && s.phi_var[ir.value_index(val)] != NO_VAR
 }
+
+// Marks a sealed join block whose predecessors are being read: a lookup that
+// comes back to it (a loop) creates its phi then.
+@(private = "file")
+PENDING :: ir.Value(0xFFFF_FFFE)
 
 @(private = "file")
 read_var :: proc(s: ^M2r, v, b: u32) -> ir.Value {
-	if val, ok := s.defs[def_key(b, v)]; ok {
+	if val := get_def(s, v, b); val != ir.NONE {
+		if val == PENDING {
+			// back at a join block whose predecessors are being read: the
+			// value depends on itself, so it needs a phi (filled by the caller
+			// below, once the predecessors are read)
+			phi := new_phi(s, v, b)
+			val = ir.make_value(.Inst, phi)
+			write_var(s, v, b, val)
+			return val
+		}
 		return ir.resolve_replacement(&s.repl, val)
 	}
 	val: ir.Value
@@ -92,9 +131,29 @@ read_var :: proc(s: ^M2r, v, b: u32) -> ir.Value {
 	} else if single, ok := single_live_pred(s, preds); ok {
 		val = read_var(s, v, single)
 	} else {
-		phi := new_phi(s, v, b)
-		write_var(s, v, b, ir.make_value(.Inst, phi)) // breaks cycles
-		val = add_phi_operands(s, v, phi, b)
+		// Read the predecessors first and create a phi only when they
+		// disagree or a lookup came back here: most join blocks would get a
+		// phi that is trivial at once (Braun et al. create it first and
+		// remove it; same result, much less work).
+		write_var(s, v, b, PENDING)
+		vals := read_operands(s, v, b)
+		cur := get_def(s, v, b)
+		if cur != PENDING {
+			val = fill_phi(s, v, ir.value_index(cur), b, vals) // a loop came back here
+		} else {
+			same := vals[0]
+			for x in vals[1:] {
+				if x != same {
+					same = ir.NONE
+					break
+				}
+			}
+			if same != ir.NONE {
+				val = same
+			} else {
+				val = fill_phi(s, v, new_phi(s, v, b), b, vals)
+			}
+		}
 	}
 	write_var(s, v, b, val)
 	return val
@@ -121,17 +180,19 @@ new_phi :: proc(s: ^M2r, v, b: u32) -> u32 {
 	n := u32(len(ir.predecessors(&s.cfg, b)))
 	phi := ir.new_phi(s.f, b, s.var_type[v], n)
 	ir.grow_replacements(&s.repl, int(phi) + 1)
+	for len(s.phi_var) <= int(phi) {
+		append(&s.phi_var, NO_VAR)
+	}
 	s.phi_var[phi] = v
+	append(&s.phis, phi)
 	s.phis_added += 1
 	return phi
 }
 
-// Reads the phi's operands from the predecessors, then sets them. Users are
-// registered only once every operand is set: a read can remove a trivial phi
-// elsewhere and recheck its users, and a half-filled phi must not be among
-// them (its empty slots would make it look trivial).
+// The value of v at the end of each predecessor of b (undef for unreachable
+// ones), resolved, one per predecessor edge.
 @(private = "file")
-add_phi_operands :: proc(s: ^M2r, v, phi, b: u32) -> ir.Value {
+read_operands :: proc(s: ^M2r, v, b: u32) -> []ir.Value {
 	preds := ir.predecessors(&s.cfg, b)
 	vals := make([]ir.Value, len(preds), context.temp_allocator)
 	for p, k in preds {
@@ -141,15 +202,31 @@ add_phi_operands :: proc(s: ^M2r, v, phi, b: u32) -> ir.Value {
 			vals[k] = ir.const_undef(s.m, s.var_type[v])
 		}
 	}
-	for p, k in preds {
+	for &x in vals {
+		x = ir.resolve_replacement(&s.repl, x)
+	}
+	return vals
+}
+
+// Completes an incomplete phi when its block is sealed.
+@(private = "file")
+add_phi_operands :: proc(s: ^M2r, v, phi, b: u32) -> ir.Value {
+	return fill_phi(s, v, phi, b, read_operands(s, v, b))
+}
+
+// Sets the phi's operands, then registers it as a user of the phis among
+// them. Users are registered only once every operand is set: a read can
+// remove a trivial phi elsewhere and recheck its users, and a half-filled
+// phi must not be among them (its empty slots would make it look trivial).
+@(private = "file")
+fill_phi :: proc(s: ^M2r, v, phi, b: u32, vals: []ir.Value) -> ir.Value {
+	for p, k in ir.predecessors(&s.cfg, b) {
 		val := ir.resolve_replacement(&s.repl, vals[k])
 		ir.set_phi_incoming(s.f, phi, u32(k), val, p)
-		if ir.value_tag(val) == .Inst {
-			if _, ours := s.phi_var[ir.value_index(val)]; ours && ir.value_index(val) != phi {
-				users := s.phi_users[ir.value_index(val)] // empty if absent
-				append(&users, phi)
-				s.phi_users[ir.value_index(val)] = users
-			}
+		if is_our_phi(s, val) && ir.value_index(val) != phi {
+			users := s.phi_users[ir.value_index(val)] // empty if absent
+			append(&users, phi)
+			s.phi_users[ir.value_index(val)] = users
 		}
 	}
 	return try_remove_trivial_phi(s, phi)
@@ -198,16 +275,14 @@ try_remove_trivial_phi :: proc(s: ^M2r, phi: u32) -> ir.Value {
 	users := s.phi_users[phi]
 	// the users now use `same`: if it is a phi of ours, they are its users
 	// (so they are rechecked when it turns out trivial too)
-	if ir.value_tag(same) == .Inst {
-		if _, ours := s.phi_var[ir.value_index(same)]; ours {
-			moved := s.phi_users[ir.value_index(same)]
-			for u in users {
-				if u != ir.value_index(same) {
-					append(&moved, u)
-				}
+	if is_our_phi(s, same) {
+		moved := s.phi_users[ir.value_index(same)]
+		for u in users {
+			if u != ir.value_index(same) {
+				append(&moved, u)
 			}
-			s.phi_users[ir.value_index(same)] = moved
 		}
+		s.phi_users[ir.value_index(same)] = moved
 	}
 	// phis using this one may have become trivial
 	for u in users {
@@ -226,37 +301,37 @@ try_remove_trivial_phi :: proc(s: ^M2r, phi: u32) -> ir.Value {
 @(private = "file")
 remove_dead_phis :: proc(s: ^M2r) -> i64 {
 	f := s.f
-	live := make(map[u32]bool, len(s.phi_var), context.temp_allocator)
+	live := make([]bool, len(s.phi_var), context.temp_allocator)
 	work := make([dynamic]u32, context.temp_allocator)
-	mark :: proc(s: ^M2r, live: ^map[u32]bool, work: ^[dynamic]u32, v: ir.Value) {
-		if ir.value_tag(v) != .Inst {
+	mark :: proc(s: ^M2r, live: []bool, work: ^[dynamic]u32, v: ir.Value) {
+		if !is_our_phi(s, v) {
 			return
 		}
 		i := ir.value_index(v)
-		if _, ours := s.phi_var[i]; ours && !live[i] {
+		if !live[i] {
 			live[i] = true
 			append(work, i)
 		}
 	}
 	for bi := f.first_block; bi != ir.NO_INDEX; bi = f.blocks[bi].next {
 		for ii := f.blocks[bi].first; ii != ir.NO_INDEX; ii = f.nodes[ii].next {
-			if _, ours := s.phi_var[ii]; ours {
+			if is_our_phi(s, ir.make_value(.Inst, ii)) {
 				continue // a phi of ours makes nothing live by itself
 			}
 			a, b := ir.inst_operands(f, &f.insts[ii])
-			for o in a { mark(s, &live, &work, o) }
-			for o in b { mark(s, &live, &work, o) }
+			for o in a { mark(s, live, &work, o) }
+			for o in b { mark(s, live, &work, o) }
 		}
 	}
 	for len(work) > 0 {
 		p := pop(&work)
 		inst := &f.insts[p]
 		for k in 0 ..< ir.phi_count(inst) {
-			mark(s, &live, &work, ir.phi_value(f, inst, k))
+			mark(s, live, &work, ir.phi_value(f, inst, k))
 		}
 	}
 	removed: i64
-	for phi in s.phi_var {
+	for phi in s.phis {
 		if s.repl.table[phi] == ir.NONE && !live[phi] {
 			ir.remove_inst(f, phi)
 			removed += 1
@@ -376,14 +451,24 @@ mem2reg :: proc(ctx: ^Pass_Context, m: ^ir.Module, f: ^ir.Function) -> (changed:
 
 	nb := len(f.blocks)
 	s.cfg = ir.build_cfg(f, context.temp_allocator)
-	s.defs = make(map[u64]ir.Value, 64, context.temp_allocator)
+	s.nvars = u32(len(s.var_type))
+	if nb * len(s.var_type) <= DENSE_DEFS_MAX {
+		s.defs_dense = make([]ir.Value, nb * len(s.var_type), context.temp_allocator)
+		mem.set(raw_data(s.defs_dense), 0xFF, len(s.defs_dense) * size_of(ir.Value)) // all NONE
+	} else {
+		s.defs_map = make(map[u64]ir.Value, 1024, context.temp_allocator)
+	}
 	s.sealed = make([]bool, nb, context.temp_allocator)
 	s.filled = make([]u32, nb, context.temp_allocator)
 	s.live_preds = make([]u32, nb, context.temp_allocator)
 	s.incomplete = make([][dynamic][2]u32, nb, context.temp_allocator)
 	s.repl = ir.make_replacements(f, context.temp_allocator)
 	s.phi_users = make(map[u32][dynamic]u32, 16, context.temp_allocator)
-	s.phi_var = make(map[u32]u32, 16, context.temp_allocator)
+	s.phi_var = make([dynamic]u32, n, 2 * n, context.temp_allocator)
+	for &x in s.phi_var {
+		x = NO_VAR
+	}
+	s.phis = make([dynamic]u32, context.temp_allocator)
 	for b in 0 ..< u32(nb) {
 		for p in ir.predecessors(&s.cfg, b) {
 			if ir.reachable(&s.cfg, p) {
@@ -462,7 +547,7 @@ mem2reg :: proc(ctx: ^Pass_Context, m: ^ir.Module, f: ^ir.Function) -> (changed:
 	for ii in dead {
 		ir.remove_inst(f, ii)
 	}
-	for phi in s.phi_var {
+	for phi in s.phis {
 		if s.repl.table[phi] != ir.NONE {
 			ir.remove_inst(f, phi)
 		}
