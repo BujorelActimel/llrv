@@ -135,6 +135,7 @@ lookup_opcode :: proc(s: string) -> (Opcode, bool) {
 	case "uitofp":        return .UIToFP, true
 	case "fptoui":        return .FPToUI, true
 	case "inttoptr":      return .IntToPtr, true
+	case "bitcast":       return .BitCast, true
 	case "fpext":         return .FPExt, true
 	case "frem":          return .FRem, true
 	case "fptrunc":       return .FPTrunc, true
@@ -1305,7 +1306,7 @@ parse_instruction :: proc(p: ^Parser) {
 		inst.ops[0] = parse_value(p, t)
 		expect(p, .Comma, "','")
 		inst.ops[1] = parse_value(p, t)
-	case .Trunc, .ZExt, .SExt, .FPTrunc, .FPExt, .FPToSI, .FPToUI, .SIToFP, .UIToFP, .PtrToInt, .IntToPtr:
+	case .Trunc, .ZExt, .SExt, .FPTrunc, .FPExt, .FPToSI, .FPToUI, .SIToFP, .UIToFP, .PtrToInt, .IntToPtr, .BitCast:
 		for {
 			if accept_word(p, "nneg") {
 				inst.flags += {.Nneg}

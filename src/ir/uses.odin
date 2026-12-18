@@ -20,7 +20,7 @@ inst_operands :: proc(f: ^Function, inst: ^Inst) -> (inline: []Value, extra: []V
 		return nil, nil
 	case .Add ..= .FRem, .ICmp, .FCmp, .Store:
 		return inst.ops[:2], nil
-	case .FNeg, .Trunc ..= .IntToPtr, .Load, .Br:
+	case .FNeg, .Trunc ..= .BitCast, .Load, .Br:
 		return inst.ops[:1], nil
 	case .Select, .Cond_Br:
 		return inst.ops[:], nil

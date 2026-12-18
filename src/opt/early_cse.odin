@@ -111,7 +111,7 @@ COMMUTATIVE :: bit_set[ir.Opcode]{.Add, .Mul, .And, .Or, .Xor, .FAdd, .FMul}
 @(private = "file")
 pure_key :: proc(inst: ^ir.Inst, repl: ^ir.Replacements) -> (k: Cse_Key, ok: bool) {
 	#partial switch inst.op {
-	case .Add ..= .FRem, .FNeg, .ICmp, .FCmp, .Trunc ..= .IntToPtr, .Select, .Gep:
+	case .Add ..= .FRem, .FNeg, .ICmp, .FCmp, .Trunc ..= .BitCast, .Select, .Gep:
 	case:
 		return {}, false
 	}

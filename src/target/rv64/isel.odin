@@ -719,6 +719,19 @@ select_inst :: proc(s: ^Isel, ii: u32, bi: u32) {
 		r := use(s, inst.ops[0])
 		w := s.m.types[inst.type].width
 		push(s.mf, mk_mv(s.vreg_of[ii], r if w == 64 else sign_extend(s, r, w)))
+	case .BitCast:
+		// the same bits in the other register file: fmv.d.x / fmv.w.x and
+		// back (fmv.x.w sign-extends, the i32 representation)
+		r := use(s, inst.ops[0])
+		src := ir.value_type(s.m, s.f, inst.ops[0])
+		d := s.vreg_of[ii]
+		switch {
+		case ir.is_int(s.m, src) && inst.type == ir.T_DOUBLE: push(s.mf, mk_r1(.Fmv_D_X, d, r))
+		case ir.is_int(s.m, src) && inst.type == ir.T_FLOAT:  push(s.mf, mk_r1(.Fmv_W_X, d, r))
+		case src == ir.T_DOUBLE && ir.is_int(s.m, inst.type): push(s.mf, mk_r1(.Fmv_X_D, d, r))
+		case src == ir.T_FLOAT && ir.is_int(s.m, inst.type):  push(s.mf, mk_r1(.Fmv_X_W, d, r))
+		case:                                                  push(s.mf, mk_mv(d, r))
+		}
 	case .IntToPtr:
 		// LLVM zero-extends a narrower integer to pointer width
 		r := use(s, inst.ops[0])
@@ -1346,6 +1359,29 @@ select_inline_intrinsic :: proc(s: ^Isel, ii: u32, name: string, args: []ir.Valu
 		push(s.mf, mk_i(.Srai, sign, x, 63))
 		push(s.mf, mk_r(.Xor, t, x, sign))
 		push(s.mf, mk_r(.Subw if name == "llvm.abs.i32" else .Sub, d, t, sign))
+	case "llvm.smin.i8", "llvm.smin.i16", "llvm.smin.i32", "llvm.smin.i64",
+	     "llvm.smax.i8", "llvm.smax.i16", "llvm.smax.i32", "llvm.smax.i64",
+	     "llvm.umin.i8", "llvm.umin.i16", "llvm.umin.i32", "llvm.umin.i64",
+	     "llvm.umax.i8", "llvm.umax.i16", "llvm.umax.i32", "llvm.umax.i64":
+		// t = a < b (signed or unsigned); m = -t; d = a ^ ((a ^ b) & m):
+		// b where t (min) or where !t (max). Narrow values are sign-extended
+		// in registers, which keeps both orders, so one compare serves every
+		// width (opt's licm and instcombine produce these).
+		a, b := use(s, args[0]), use(s, args[1])
+		unsigned := name[5] == 'u'
+		is_max := name[6:9] == "max"
+		t, m, x, y := new_vreg(s.mf, .Int), new_vreg(s.mf, .Int), new_vreg(s.mf, .Int), new_vreg(s.mf, .Int)
+		push(s.mf, mk_r(.Sltu if unsigned else .Slt, t, a, b))
+		if is_max {
+			push(s.mf, mk_i(.Addi, m, t, -1)) // all ones where a >= b
+		} else {
+			push(s.mf, mk_r(.Sub, m, ZERO, t)) // all ones where a < b
+		}
+		push(s.mf, mk_r(.Xor, x, a, b))
+		push(s.mf, mk_r(.And, y, x, m))
+		// min: m = -t selects a where a < b: d = b ^ ((a ^ b) & m)
+		// max: m = t - 1 selects a where a >= b: d = b ^ ((a ^ b) & m)
+		push(s.mf, mk_r(.Xor, d, b, y))
 	case "llvm.va_start.p0":
 		// *ap = address of the first variadic argument
 		if !s.m.types[s.g.type].vararg {

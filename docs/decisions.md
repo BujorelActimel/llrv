@@ -189,3 +189,9 @@ Older entries in this file and in `measurements.md` name the scripts that were c
 **Why it is sound.** Replacing poison by undef is a refinement LLVM itself allows (undef is more defined). freeze only guarantees a concrete value, and llrv's backend gives every value a concrete bit pattern. A constant callee is an indirect call through a known address (opt's gvn propagates sentinels such as SQLite's `(void*)-1` into calls on dead paths).
 
 **Scope.** None of these occur in the census input; llrv's own passes do not produce them. Still rejected: `bitcast` (gvn's coercions between integer and floating-point loads), fast-math flags, `samesign`, `llvm.smax` and friends.
+
+## 2026-12-18: `bitcast` in the IR; min/max intrinsics in the backend
+
+**Decision.** The IR gains `bitcast` between an integer and a floating-point type of the same size (isel: `fmv.d.x` / `fmv.w.x` and back, or a copy), and the backend lowers `llvm.smin/smax/umin/umax` at every width (compare plus a branch-free select; narrow values are sign-extended in registers, which keeps both orders).
+
+**Why.** opt's gvn (load coercion), licm and instcombine produce them; without them llrv could not compile those passes' output, so the pass study could not measure gvn and licm with llrv's backend. None occur in the census input or in llrv's own passes. Test `tests/ll/minmax_bitcast.ll` (edge values at every width, both directions of bitcast, -0.0).

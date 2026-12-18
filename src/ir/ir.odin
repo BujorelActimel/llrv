@@ -50,7 +50,7 @@ Opcode :: enum u8 {
 	// compare
 	ICmp, FCmp,
 	// casts
-	Trunc, ZExt, SExt, FPTrunc, FPExt, FPToSI, FPToUI, SIToFP, UIToFP, PtrToInt, IntToPtr,
+	Trunc, ZExt, SExt, FPTrunc, FPExt, FPToSI, FPToUI, SIToFP, UIToFP, PtrToInt, IntToPtr, BitCast,
 	// other
 	Select, Phi, Alloca, Load, Store, Gep, Call,
 	// terminators
@@ -92,6 +92,7 @@ OPCODE_NAMES := [Opcode]string {
 	.UIToFP      = "uitofp",
 	.PtrToInt    = "ptrtoint",
 	.IntToPtr    = "inttoptr",
+	.BitCast     = "bitcast",
 	.Select      = "select",
 	.Phi         = "phi",
 	.Alloca      = "alloca",
@@ -107,7 +108,7 @@ OPCODE_NAMES := [Opcode]string {
 }
 
 is_binary :: #force_inline proc(op: Opcode) -> bool { return op >= .Add && op <= .FRem }
-is_cast :: #force_inline proc(op: Opcode) -> bool { return op >= .Trunc && op <= .IntToPtr }
+is_cast :: #force_inline proc(op: Opcode) -> bool { return op >= .Trunc && op <= .BitCast }
 is_terminator :: #force_inline proc(op: Opcode) -> bool { return op >= .Br }
 
 ICmp_Pred :: enum u8 { Eq, Ne, Ugt, Uge, Ult, Ule, Sgt, Sge, Slt, Sle }

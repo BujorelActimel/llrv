@@ -349,6 +349,13 @@ verify_inst :: proc(v: ^Verifier, ii: u32, fty: ^Type) {
 			errorf(v, ii, "inttoptr from non-integer")
 		}
 		expect_type(v, ii, inst.type, T_PTR, "result")
+	case .BitCast:
+		// between an integer and a floating-point type of the same size
+		s := check_operand(v, ii, inst.ops[0])
+		ok := (is_int(m, s) || is_fp(m, s)) && (is_int(m, inst.type) || is_fp(m, inst.type)) && m.types[s].size == m.types[inst.type].size
+		if !ok {
+			errorf(v, ii, "bitcast between types of different kinds or sizes")
+		}
 	case .Select:
 		expect_type(v, ii, check_operand(v, ii, inst.ops[0]), T_I1, "condition")
 		expect_type(v, ii, check_operand(v, ii, inst.ops[1]), inst.type, "true value")

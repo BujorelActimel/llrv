@@ -437,7 +437,7 @@ print_inst :: proc(pr: ^Printer, ii: u32) {
 		print_typed_value(pr, vt(pr, inst.ops[0]), inst.ops[0])
 		strings.write_string(b, ", ")
 		print_value(pr, inst.ops[1])
-	case .Trunc, .ZExt, .SExt, .FPTrunc, .FPExt, .FPToSI, .FPToUI, .SIToFP, .UIToFP, .PtrToInt, .IntToPtr:
+	case .Trunc, .ZExt, .SExt, .FPTrunc, .FPExt, .FPToSI, .FPToUI, .SIToFP, .UIToFP, .PtrToInt, .IntToPtr, .BitCast:
 		if .Nneg in inst.flags { strings.write_string(b, " nneg") }
 		if .Nuw in inst.flags  { strings.write_string(b, " nuw") }
 		if .Nsw in inst.flags  { strings.write_string(b, " nsw") }
