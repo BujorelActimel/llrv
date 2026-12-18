@@ -101,3 +101,21 @@ replacements_chain :: proc(t: ^testing.T) {
 	testing.expect_value(t, c[a], 0)
 	testing.expect_value(t, c[p], 0)
 }
+
+@(test)
+replacements_grow :: proc(t: ^testing.T) {
+	context.allocator = arena()
+	m := parse(USES)
+	f := &m.funcs[0]
+	r := ir.make_replacements(f)
+	n := len(r.table)
+	// an instruction created afterwards can be replaced once the table grows
+	p := ir.new_phi(f, f.blocks[f.first_block].next, ir.T_I32, 2)
+	testing.expect(t, int(p) >= n)
+	ir.grow_replacements(&r, int(p) + 1)
+	testing.expect(t, len(r.table) > int(p))
+	ir.set_replacement(&r, p, ir.make_value(.Arg, 0))
+	testing.expect_value(t, ir.resolve_replacement(&r, ir.make_value(.Inst, p)), ir.make_value(.Arg, 0))
+	// existing entries survive, new ones start empty
+	testing.expect_value(t, r.table[0], ir.NONE)
+}

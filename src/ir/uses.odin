@@ -96,6 +96,21 @@ make_replacements :: proc(f: ^Function, allocator := context.allocator) -> Repla
 	return Replacements{table}
 }
 
+// Makes room for instruction ids below n, for instructions created after
+// make_replacements (mem2reg replaces phis it created itself).
+grow_replacements :: proc(r: ^Replacements, n: int, allocator := context.allocator) {
+	if n <= len(r.table) {
+		return
+	}
+	size := max(n, 2 * len(r.table))
+	table := make([]Value, size, allocator)
+	copy(table, r.table)
+	for &v in table[len(r.table):] {
+		v = NONE
+	}
+	r.table = table
+}
+
 // Records that every use of instruction i becomes v. v may itself be
 // replaced later; a chain that leads back to i is a bug in the caller.
 // Removing i from the layout stays the caller's job.
