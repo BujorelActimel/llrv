@@ -38,7 +38,7 @@ Layout_Edge :: struct {
 }
 
 // Does block b continue into b + 1 when its last instruction is done?
-@(private = "file")
+@(private)
 falls_through :: proc(f: ^MFunction, b: u32) -> bool {
 	insts := block_insts(f, b)
 	if len(insts) == 0 {

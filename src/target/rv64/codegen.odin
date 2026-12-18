@@ -64,6 +64,7 @@ Codegen_Options :: struct {
 	no_sched:    bool, // skip instruction scheduling (sched.odin)
 	no_copyprop: bool, // skip copy propagation after allocation (copyprop.odin)
 	no_layout:   bool, // keep blocks in isel's order (layout.odin)
+	no_retdup:   bool, // skip return duplication (retdup.odin)
 	// Nonzero: 0-15 nops before each function, from a hash of the seed and
 	// the function name. Moves code without changing it, to measure how
 	// much a benchmark depends on placement (docs/measurements.md).
@@ -84,6 +85,7 @@ Codegen_Result :: struct {
 	sched:  Sched_Stats,
 	copyprop: Copyprop_Stats,
 	layout:   Layout_Stats,
+	retdup:   Retdup_Stats,
 }
 
 // Reports unsupported input and stops. Code generation never skips
@@ -165,6 +167,9 @@ compile_module :: proc(m: ^ir.Module, opts: Codegen_Options = {}) -> Codegen_Res
 		lap(&res, .Regalloc, &t)
 		if !opts.no_layout {
 			res.layout.moved += block_layout(mf).moved
+		}
+		if !opts.no_retdup {
+			res.retdup.duplicated += duplicate_returns(mf).duplicated
 		}
 		lower_frame(mf)
 		if !opts.no_shrink {
