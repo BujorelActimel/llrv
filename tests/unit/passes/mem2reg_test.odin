@@ -21,7 +21,7 @@ declare void @take(i32)
 run_m2r :: proc(t: ^testing.T, body: string, loc := #caller_location) -> (string, opt.Result) {
 	src := strings.concatenate({M2R_HEAD, body})
 	m := ir.parse_module("test.ll", transmute([]u8)src)
-	out := strings.builder_make(context.temp_allocator)
+	out := strings.builder_make() // not temp: the pass manager resets it after each pass
 	res := opt.run_pipeline(m, options("mem2reg", &out))
 	testing.expectf(t, res.error == "", "pipeline error: %s", res.error, loc = loc)
 	return ir.print_module(m), res

@@ -211,7 +211,14 @@ run_pipeline :: proc(m: ^ir.Module, opts: Options) -> Result {
 				emit(opts.print_to, fmt.tprintf("BISECT: running pass (%d) %s on %s\n", applications^, p.name, where_))
 			}
 			t := time.tick_now()
-			changed := p.run_func(ctx, m, f) if p.kind == .Function else p.run_module(ctx, m)
+			changed: bool
+			{
+				// a pass's scratch (CFGs, dominator trees, tables) lives in the
+				// temporary allocator: reset it after every application, or it
+				// grows with the module (results live in the module's arrays)
+				runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+				changed = p.run_func(ctx, m, f) if p.kind == .Function else p.run_module(ctx, m)
+			}
 			ctx.stats.ms += time.duration_milliseconds(time.tick_since(t))
 			ctx.stats.runs += 1
 			if changed {

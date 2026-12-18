@@ -9,7 +9,7 @@ import "../../../src/opt"
 run_pipeline_src :: proc(t: ^testing.T, pipeline, body: string, loc := #caller_location) -> (string, opt.Result) {
 	src := strings.concatenate({M2R_HEAD, body})
 	m := ir.parse_module("test.ll", transmute([]u8)src)
-	out := strings.builder_make(context.temp_allocator)
+	out := strings.builder_make() // not temp: the pass manager resets it after each pass
 	res := opt.run_pipeline(m, options(pipeline, &out))
 	testing.expectf(t, res.error == "", "pipeline error: %s", res.error, loc = loc)
 	return ir.print_module(m), res

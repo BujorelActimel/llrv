@@ -112,7 +112,7 @@ counter :: proc(st: opt.Pass_Stats, name: string) -> i64 {
 @(test)
 counters_and_changes :: proc(t: ^testing.T) {
 	context.allocator = arena()
-	out := strings.builder_make(context.temp_allocator)
+	out := strings.builder_make() // not temp: the pass manager resets it after each pass
 	res := opt.run_pipeline(module(), options("t-count, t-touch", &out))
 	testing.expect_value(t, res.error, "")
 	testing.expect_value(t, len(res.stats), 2)
@@ -137,7 +137,7 @@ pipeline_errors_and_presets :: proc(t: ^testing.T) {
 @(test)
 disable_and_only_funcs :: proc(t: ^testing.T) {
 	context.allocator = arena()
-	out := strings.builder_make(context.temp_allocator)
+	out := strings.builder_make() // not temp: the pass manager resets it after each pass
 	o := options("t-count,t-touch", &out)
 	o.disabled = {"t-touch"}
 	o.only_funcs = {"two"}
@@ -152,7 +152,7 @@ disable_and_only_funcs :: proc(t: ^testing.T) {
 @(test)
 bisect_limit :: proc(t: ^testing.T) {
 	context.allocator = arena()
-	out := strings.builder_make(context.temp_allocator)
+	out := strings.builder_make() // not temp: the pass manager resets it after each pass
 	o := options("t-count,t-touch", &out)
 	o.bisect_limit = 4 // 3 applications of t-count, then one of t-touch
 	res := opt.run_pipeline(module(), o)
@@ -168,7 +168,7 @@ bisect_limit :: proc(t: ^testing.T) {
 @(test)
 verifier_catches_a_broken_pass :: proc(t: ^testing.T) {
 	context.allocator = arena()
-	out := strings.builder_make(context.temp_allocator)
+	out := strings.builder_make() // not temp: the pass manager resets it after each pass
 	res := opt.run_pipeline(module(), options("t-count,t-corrupt,t-touch", &out))
 	testing.expect(t, strings.contains(res.error, "invalid after pass 't-corrupt'"), res.error)
 	testing.expect_value(t, res.stats[2].runs, 0) // stopped before t-touch
@@ -177,7 +177,7 @@ verifier_catches_a_broken_pass :: proc(t: ^testing.T) {
 @(test)
 failing_pass_and_print_after :: proc(t: ^testing.T) {
 	context.allocator = arena()
-	out := strings.builder_make(context.temp_allocator)
+	out := strings.builder_make() // not temp: the pass manager resets it after each pass
 	o := options("t-count,print,t-fail", &out)
 	o.print_after = {"t-count"}
 	res := opt.run_pipeline(module(), o)

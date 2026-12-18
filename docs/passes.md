@@ -42,7 +42,7 @@ What a pass gets from `Pass_Context`:
 | `fail(ctx, "...", args)` | stop the pipeline with an error (for checking passes) |
 | `ctx.function` | name of the function being processed |
 
-Memory: allocate from `context.allocator` freely; the whole module lives in one arena and is freed at exit. Use `context.temp_allocator` for scratch that should not outlive the call, but never `free_all` it: the caller may hold temporary memory too.
+Memory: allocate from `context.allocator` for anything that outlives the pass (IR changes, counters); the whole module lives in one arena and is freed at exit. Use `context.temp_allocator` for scratch (CFGs, dominator trees, tables): the pass manager resets it after every pass application (per function for function passes), which keeps peak memory flat (sqlite3.ll: 345 -> 110 MB). So nothing that outlives the application may live there, including buffers handed in from outside; never `free_all` it yourself.
 
 ## The IR you work on
 
