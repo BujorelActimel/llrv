@@ -251,8 +251,22 @@ main :: proc() {
 		}
 	}
 	if board.rows != nil {
-		_, g := speed(board.rows, "ms_min", "llrv", items(board.rows, "ms_min"))
-		append(&sum, row(fmt.aprintf("code quality, board (%s)", common.result_text(board.rows, "config", "board", "")), pct(g), "80%", "measured (wall, min of runs)"))
+		bits := items(board.rows, "ms_min")
+		_, g := speed(board.rows, "ms_min", "llrv", bits)
+		val := pct(g)
+		geos: [dynamic]f64
+		append(&geos, g)
+		for b in builds_in(board.rows, "ms_min") {
+			if strings.has_prefix(b, "llrv pad") {
+				_, gp := speed(board.rows, "ms_min", b, bits)
+				append(&geos, gp)
+			}
+		}
+		if len(geos) > 1 {
+			slice.sort(geos[:])
+			val = fmt.aprintf("%s median over %d placements (%s to %s)", pct(geos[len(geos) / 2]), len(geos), pct(geos[0]), pct(geos[len(geos) - 1]))
+		}
+		append(&sum, row(fmt.aprintf("code quality, board (%s)", common.result_text(board.rows, "config", "board", "")), val, "80%", "measured (wall, min of runs)"))
 	}
 	md_table({"quantity", "llrv", "goal", "kind"}, sum[:])
 
