@@ -121,7 +121,9 @@ bench-compile: test-lua test-sqlite $(B)/tools/compilebench $(B)/llrv
 bench-insns: test-lua test-sqlite $(B)/tools/insncount $(B)/llrv
 	LLRV=$(B)/llrv $(B)/tools/insncount
 
-# Estimated cycles (llvm-mca, SpacemiT X60 model) of the bench-insns builds.
+# Estimated cycles (llvm-mca, MCA_CPU, default sifive-u74) of the bench-insns builds.
+# A development aid only, not in the report (the boards measure); to be removed
+# once the VisionFive 2 (U74) runs.
 bench-cycles: $(B)/tools/cycles
 	$(B)/tools/cycles
 
@@ -133,12 +135,10 @@ bench-board: $(B)/tools/board
 # then one Markdown document in build/report/report.md. The board run needs
 # BOARD=host (and BOARD_SEEDS="1 2 3 4" for placement samples). report-log
 # also appends the report to docs/measurements.md.
-REPORT_TOOLS := $(addprefix $(B)/tools/,report insncount compilebench cycles board)
+REPORT_TOOLS := $(addprefix $(B)/tools/,report insncount compilebench board)
 report: test $(REPORT_TOOLS) $(B)/llrv
 	LLRV=$(B)/llrv $(B)/tools/insncount
 	LLRV=$(B)/llrv $(B)/tools/compilebench $(RUNS)
-	MCA_CPU=sifive-u74 $(B)/tools/cycles
-	MCA_CPU=sifive-p550 $(B)/tools/cycles
 	$(if $(BOARD),LLRV=$(B)/llrv $(B)/tools/board,@echo "report: BOARD not set, no board run (BOARD=host BOARD_SEEDS=\"1 2 3 4\")")
 	LLRV=$(B)/llrv $(B)/tools/report > /dev/null
 
