@@ -19,16 +19,25 @@ package rv64
 // written register a class of its own. At the start of a block every
 // register is in a class of its own. Deleting a copy whose destination
 // already holds the value never changes what any later instruction reads.
+//
+// Spill slots take part too (spill reload forwarding): a spill store puts
+// the slot into the stored register's class; a reload from a slot whose
+// value a register of the same file still holds becomes `mv` (or nothing,
+// when the destination already holds it). Only the allocator's spill slots
+// (Frame_Object.spill): nothing but their spill stores writes them, calls
+// included. Runs before frame lowering, while frame accesses still name
+// their frame object.
 
 Copyprop_Stats :: struct {
-	removed: int, // copies deleted
+	removed: int, // copies and reloads deleted
+	reloads: int, // spill reloads deleted or turned into a copy
 }
 
 copy_propagate :: proc(f: ^MFunction) -> Copyprop_Stats {
 	stats: Copyprop_Stats
 	dead := make([]bool, len(f.insts), context.temp_allocator)
 	cls: [64]u32
-	next: u32
+	next: u32 = 1 // class 0 means "unknown" for spill slots
 
 	fresh_all :: proc(cls: ^[64]u32, next: ^u32) {
 		for &c in cls {
@@ -45,10 +54,47 @@ copy_propagate :: proc(f: ^MFunction) -> Copyprop_Stats {
 		next^ += 1
 	}
 
+	slot_cls := make([]u32, len(f.frame), context.temp_allocator) // 0: unknown
 	for blk in f.blocks {
 		fresh_all(&cls, &next)
+		for &c in slot_cls {
+			c = 0
+		}
 		for k in blk.first ..< blk.first + blk.n {
 			inst := &f.insts[k]
+			// spill stores and reloads
+			if inst.pseudo == .None && .Frame in inst.flags && inst.imm == 0 && f.frame[inst.rs1].spill {
+				#partial switch inst.op {
+				case .Sd, .Fsd:
+					slot_cls[inst.rs1] = cls[inst.rs2]
+					continue
+				case .Ld, .Fld:
+					d := inst.rd
+					want := slot_cls[inst.rs1]
+					if want != 0 {
+						if cls[d] == want {
+							dead[k] = true // d already holds the slot's value
+							stats.removed += 1
+							stats.reloads += 1
+							continue
+						}
+						// a register of the same file holding it: copy instead
+						fp := d >= 32
+						for r in 1 ..< 64 {
+							if cls[r] == want && (r >= 32) == fp {
+								inst^ = mk_mv(d, Reg(r))
+								stats.reloads += 1
+								break
+							}
+						}
+						cls[d] = want
+					} else {
+						fresh(&cls, &next, d)
+						slot_cls[inst.rs1] = cls[d]
+					}
+					continue
+				}
+			}
 			if inst.pseudo == .Mv {
 				d, s := inst.rd, inst.rs1
 				assert(is_physical(d) && is_physical(s), "copy propagation runs after register allocation")

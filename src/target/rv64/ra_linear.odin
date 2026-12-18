@@ -731,6 +731,7 @@ regalloc_linear :: proc(f: ^MFunction, check: bool, coalesce := true) -> Regallo
 				obj = pop(&free_slots)
 			} else {
 				obj = new_frame_object(f, 8, 8)
+				f.frame[obj].spill = true
 			}
 			slot[vidx(iv.vreg)] = obj
 			append(&in_use, Slot_Use{obj, iv.end})

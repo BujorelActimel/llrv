@@ -194,6 +194,9 @@ Frame_Object :: struct {
 	// in_offset from sp at entry, above this function's frame.
 	incoming: bool,
 	in_offset: i64,
+	// A spill slot of the register allocator: written only by its spill
+	// stores (never through a pointer), so copy propagation may forward it.
+	spill: bool,
 }
 
 Known_Ext :: struct {
