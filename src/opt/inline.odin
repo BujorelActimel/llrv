@@ -17,8 +17,11 @@ package opt
 //   - otherwise when the callee has at most `threshold` instructions
 //     (-inline-threshold, default INLINE_THRESHOLD);
 //   - but never when the caller would grow past INLINE_CALLER_MAX
-//     instructions (compile time: register allocation is superlinear in
-//     function size).
+//     instructions (-inline-caller-max). Measured (docs/measurements.md,
+//     2026-12-18): growing the interpreter loops (luaV_execute, about 4400
+//     instructions; sqlite3VdbeExec, about 9200) costs more than it saves:
+//     their register pressure rises and hot values spill (mandel 112 ->
+//     103% of -O1 with a cap of 20000, back to 112% with 4000).
 //
 // The copy: the caller's block is split after the call; the callee's
 // blocks are cloned between the two halves (instructions appended to the
@@ -39,10 +42,20 @@ register_inline :: proc "contextless" () {
 }
 
 INLINE_THRESHOLD :: 40
-INLINE_CALLER_MAX :: 20000
+INLINE_CALLER_MAX :: 4000
 
-// Set by the driver from -inline-threshold; 0 means INLINE_THRESHOLD.
+// Set by the driver from -inline-threshold and -inline-caller-max; 0 means
+// the defaults above.
 inline_threshold: int
+inline_caller_max: int
+
+set_inline_caller_max :: proc(v: string) -> bool {
+	n, ok := strconv.parse_int(v)
+	if ok && n > 0 {
+		inline_caller_max = n
+	}
+	return ok
+}
 
 set_inline_threshold :: proc(v: string) -> bool {
 	n, ok := strconv.parse_int(v)
@@ -258,6 +271,7 @@ inline_call :: proc(m: ^ir.Module, f: ^ir.Function, c: u32, g: ^ir.Function, rep
 
 inline_pass :: proc(ctx: ^Pass_Context, m: ^ir.Module) -> (changed: bool) {
 	threshold := inline_threshold if inline_threshold > 0 else INLINE_THRESHOLD
+	caller_max := inline_caller_max if inline_caller_max > 0 else INLINE_CALLER_MAX
 	nf := len(m.funcs)
 	if nf == 0 {
 		return false
@@ -338,7 +352,7 @@ inline_pass :: proc(ctx: ^Pass_Context, m: ^ir.Module) -> (changed: bool) {
 			if !(.Alwaysinline in gl.fn_attrs || only_site || size[gi] <= threshold) {
 				continue
 			}
-			if size[fi] + size[gi] > INLINE_CALLER_MAX {
+			if size[fi] + size[gi] > caller_max {
 				continue
 			}
 			v := inline_call(m, f, c, g, &repl)
