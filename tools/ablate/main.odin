@@ -28,7 +28,8 @@ package main
 // still add something to llrv's pipeline as it is.
 //
 // Usage: ablate [pipeline-name...]   (default: all; `make ablate`)
-// Env:   LLRV (default build/llrv), OPT (default opt), CLANG, ABLATE_BASE
+// Env:   LLRV (default build/llrv), OPT (default opt), CLANG, ABLATE_BASE,
+//        ABLATE_LLRV_PASSES (llrv passes run on opt's output, default none)
 
 import "core:fmt"
 import "core:math"
@@ -266,7 +267,7 @@ main :: proc() {
 		outer: for k in 0 ..< 2 {
 			for ll in opt_ll[k] {
 				o := common.cat(ll[:len(ll) - 3], ".o")
-				r := common.run({llrv, ll, "-passes=", "-o", o})
+				r := common.run({llrv, ll, common.cat("-passes=", common.env("ABLATE_LLRV_PASSES", "")), "-o", o})
 				if !r.ok {
 					m.reject = strings.trim_space(common.head(r.stderr, 1))
 					m.llrv_ok = false
