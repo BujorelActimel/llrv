@@ -14,18 +14,18 @@ Last updated: 2026-12-18. Numbers come from `make report` (the latest full repor
 
 About two months ahead of schedule. Both thesis commitments are met; the working target is now to approach clang -O2 (`decisions.md`, 2026-12-18).
 
-## Numbers (report of 2026-12-18, commit b7e2b82, llrv with only its own passes)
+## Numbers (report of 2026-12-18, llrv with only its own passes: mem2reg, early-cse, inline, globaldce)
 
 | | llrv | goal |
 |---|---|---|
-| compile time, sqlite3.ll | 17.7x faster than clang -O1 (this Mac) | 5x, stretch 10x |
-| code quality, Megrez (SiFive P550, out-of-order) | 91.7% of -O1 (median over 5 placements; -O2: 101.9%) | 80%, stretch 90% |
-| code quality, executed instructions (qemu, proxy) | 93.5% of -O1 | |
+| compile time, sqlite3.ll | 12.6x faster than clang -O1 (this Mac) | 5x, stretch 10x |
+| code quality, Megrez (SiFive P550, out-of-order) | 98.3% of -O1 (median over 5 placements; clang -O2: 101.9%) | 80%, stretch 90%; target: -O2 |
+| code quality, executed instructions (qemu, proxy) | 98.7% of -O1 | |
 | code quality, VisionFive 2 (SiFive U74, in-order) | not measured yet | |
 
-- LLVM's backend on the same mem2reg input: 91.1% on the Megrez; llrv matches it.
-- Weakest benchmarks: speedtest1 (78%) and Lua strings (82%): call-heavy (inlining) and repeated loads (no load elimination yet).
-- Code size: Lua +0.9%, SQLite -15% against clang -O1 (no inlining). Peak memory on sqlite3.ll: 117 MB (clang -O1: 354 MB).
+- Weakest benchmarks: speedtest1 (86.7%) and Lua strings (92.0%); best: mandel (112.3%), fib (104.5%).
+- Code size: +11% (Lua) and +9% (SQLite) over clang -O1 (inlining). Peak memory on sqlite3.ll: 255 MB (clang -O1: 353 MB).
+- Pass study (`make ablate`): inlining was the largest gain, then redundancy elimination (gvn, early-cse), jump threading, tail-call elimination; TBAA worth about 0.1 point.
 
 ## What exists
 
@@ -38,9 +38,7 @@ About two months ahead of schedule. Both thesis commitments are met; the working
 ## Next steps
 
 1. **VisionFive 2** (arrived; waiting for case and cooler): Linux, fixed clock, then `make report BOARD=<host> BOARD_SEEDS="1 2 3 4"`. Decides copy propagation (kept on until then) and gives the in-order numbers.
-2. **Pass study** (`tools/ablate`): what each LLVM -O1/-O2 pass adds to mem2reg output on our benchmarks, compiled by llrv; ranks the middle-end work.
-3. **IR gap report** (`tools/irgap`): per function, where llrv's IR stays larger than LLVM's after the matching pipeline.
-4. **Middle-end passes** in the order the study gives, each with tests and a report run; inlining is in the plan now. TBAA in the IR decided after the study.
+2. **More middle-end** toward -O2, in the order of the pass study: GVN-style redundancy elimination across blocks, jump threading, tail-call elimination, then instcombine-style patterns one by one; `make irgap` against LLVM's pipelines for the to-do list. speedtest1 and strings are where the gap is.
 5. **Compile time on the Linux PC** (`make report` there): the thesis compile-time numbers (this Mac adds about 34 ms of process start-up per file).
 6. **Writing**: background and related work (December, January); design pages for mem2reg, the allocator and the measurement method (placement noise).
 
