@@ -43,7 +43,7 @@ none:
 }
 
 @(test)
-jt_not_when_values_escape :: proc(t: ^testing.T) {
+jt_copies_block_with_escaping_values :: proc(t: ^testing.T) {
 	context.allocator = arena()
 	out, res := run_pipeline_src(t, "jump-threading", `define i32 @f(i1 %a, i32 %x) {
 entry:
@@ -61,7 +61,11 @@ e:
   ret i32 %z
 }
 `)
-	// %y is used by `ret` and `add` outside mid: threading would need a copy
-	testing.expect_value(t, counter(res.stats[0], "edges threaded"), 0)
-	expect_has(t, out, "phi i1")
+	// %y escapes mid (used by `ret` and `add`), so each edge gets its own
+	// copy of mid; the slot-and-mem2reg repair gives each path its value
+	// (the verifier runs after the pass and checks SSA)
+	testing.expect_value(t, counter(res.stats[0], "edges threaded"), 2)
+	expect_has(t, out, "ret i32 1")
+	expect_has(t, out, "add i32 %1, 2")
+	expect_not(t, out, "phi")
 }
