@@ -167,6 +167,9 @@ main :: proc() {
 	sq_ll := []string{common.path(corpus, "sqlite", "ll", "sqlite3.ll"), common.path(corpus, "sqlite", "ll", "speedtest1.ll")}
 	base := common.repo("build", "ablate")
 	common.mkdir(base)
+	// the clang -O1 reference always compiles the census input (built before
+	// the inputs may become llrv's own output below)
+	census_lua, census_sq := lua_ll, sq_ll
 	if common.env("ABLATE_BASE", "") == "llrv" {
 		// the inputs become llrv's own output after its default pipeline
 		dir := common.path(base, "llrv_base")
@@ -203,7 +206,7 @@ main :: proc() {
 	// the reference: clang -O1 on the census .ll
 	ref_dir := common.path(base, "clang_O1")
 	common.mkdir(ref_dir)
-	ref_exes := build_clang(ref_dir, lua_ll, sq_ll, "-O1", false)
+	ref_exes := build_clang(ref_dir, census_lua, census_sq, "-O1", false)
 	ref_counts := make([]i64, len(benches))
 	ref_out := make([]string, len(benches))
 	for b, i in benches {
