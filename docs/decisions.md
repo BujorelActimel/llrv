@@ -195,3 +195,9 @@ Older entries in this file and in `measurements.md` name the scripts that were c
 **Decision.** The IR gains `bitcast` between an integer and a floating-point type of the same size (isel: `fmv.d.x` / `fmv.w.x` and back, or a copy), and the backend lowers `llvm.smin/smax/umin/umax` at every width (compare plus a branch-free select; narrow values are sign-extended in registers, which keeps both orders).
 
 **Why.** opt's gvn (load coercion), licm and instcombine produce them; without them llrv could not compile those passes' output, so the pass study could not measure gvn and licm with llrv's backend. None occur in the census input or in llrv's own passes. Test `tests/ll/minmax_bitcast.ll` (edge values at every width, both directions of bitcast, -0.0).
+
+## 2026-12-19: instruction simplification in early-cse; GVN not built
+
+**Decision.** early-cse simplifies every instruction before hashing it (`src/opt/simplify.odin`, LLVM's InstSimplify for the cases the corpus has: zero GEPs, trivial phis, constant folding, identities, bool round trips, a small known-bits rule for redundant masks; never creates instructions; `-no-cse-simplify` turns it off). GVN is not built for now.
+
+**Why.** The pass study split GVN's apparent gain (+0.7 with llrv's backend after the isel fixes of 2026-12-18): LLVM's plain early-cse gave more (+1.0) than gvn, and what it removed was simplification (7,947 all-zero GEPs that hid equal addresses, bool round trips, a redundant `and` on luaV_execute's per-jump path), not memory work. With the simplification in llrv's early-cse, llrv's default pipeline went from 102.4% to 103.3% of clang -O1 (executed instructions), LLVM's early-cse on top adds +0.1, and gvn on top costs -0.2 with llrv's backend (+0.8 with LLVM's: load PRE and cross-block load elimination, which llrv's backend does not turn into a gain). By the rule that a pass must pay, GVN stays unwritten; revisit if the backend changes (board numbers, the U74).

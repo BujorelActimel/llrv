@@ -1,8 +1,10 @@
 package opt
 
 // early-cse: removes instructions that recompute a value already available,
-// walking the dominator tree (LLVM's EarlyCSE, without its simplification
-// and with only the memory part that needs no alias analysis):
+// walking the dominator tree (LLVM's EarlyCSE, with the memory part that
+// needs no alias analysis only):
+//   - simplification first (simplify.odin): an instruction whose value is
+//     an operand, another value or a constant is replaced by it;
 //   - pure expressions (arithmetic, compares, casts, select, getelementptr):
 //     a second instruction with the same opcode, type, predicate and
 //     operands, in a block the first one dominates, is replaced by the first.
@@ -153,6 +155,10 @@ writes_memory :: proc(m: ^ir.Module, f: ^ir.Function, inst: ^ir.Inst) -> bool {
 	return false
 }
 
+// Simplify each instruction before hashing it (simplify.odin); off with
+// -no-cse-simplify, to measure what the simplification adds.
+early_cse_simplify := true
+
 POISON_FLAGS :: ir.Inst_Flags{.Nuw, .Nsw, .Exact, .Inbounds, .Nneg, .Disjoint}
 
 early_cse :: proc(ctx: ^Pass_Context, m: ^ir.Module, f: ^ir.Function) -> (changed: bool) {
@@ -172,7 +178,7 @@ early_cse :: proc(ctx: ^Pass_Context, m: ^ir.Module, f: ^ir.Function) -> (change
 	t.undo = make([dynamic]Undo, 0, 256, context.temp_allocator)
 
 	dead := make([dynamic]u32, context.temp_allocator)
-	exprs, loads: i64
+	exprs, loads, simplified: i64
 
 	// iterative preorder walk of the dominator tree; each frame remembers
 	// the undo-log size to pop back to and the generation to restore
@@ -187,9 +193,17 @@ early_cse :: proc(ctx: ^Pass_Context, m: ^ir.Module, f: ^ir.Function) -> (change
 	next_gen: u32 = 2
 
 	visit :: proc(m: ^ir.Module, f: ^ir.Function, b: u32, t: ^Cse_Table, repl: ^ir.Replacements, dead: ^[dynamic]u32,
-	              gen: ^u32, next_gen: ^u32, exprs, loads: ^i64) {
+	              gen: ^u32, next_gen: ^u32, exprs, loads, simplified: ^i64) {
 		for ii := f.blocks[b].first; ii != ir.NO_INDEX; ii = f.nodes[ii].next {
 			inst := &f.insts[ii]
+			if early_cse_simplify {
+				if v, ok := simplify_inst(m, f, ii, repl); ok {
+					ir.set_replacement(repl, ii, v)
+					append(dead, ii)
+					simplified^ += 1
+					continue
+				}
+			}
 			if k, ok := pure_key(inst, repl); ok {
 				i := find_slot(t, &k)
 				if t.slots[i].used {
@@ -229,7 +243,7 @@ early_cse :: proc(ctx: ^Pass_Context, m: ^ir.Module, f: ^ir.Function) -> (change
 	}
 
 	entry := cfg.rpo[0]
-	visit(m, f, entry, &t, &repl, &dead, &gen, &next_gen, &exprs, &loads)
+	visit(m, f, entry, &t, &repl, &dead, &gen, &next_gen, &exprs, &loads, &simplified)
 	append(&stack, Frame{entry, 0, len(t.undo), gen})
 	for len(stack) > 0 {
 		top := &stack[len(stack) - 1]
@@ -252,7 +266,7 @@ early_cse :: proc(ctx: ^Pass_Context, m: ^ir.Module, f: ^ir.Function) -> (change
 			gen = next_gen // another path may have written memory
 			next_gen += 1
 		}
-		visit(m, f, c, &t, &repl, &dead, &gen, &next_gen, &exprs, &loads)
+		visit(m, f, c, &t, &repl, &dead, &gen, &next_gen, &exprs, &loads, &simplified)
 		append(&stack, Frame{c, 0, len(t.undo), gen})
 	}
 
@@ -265,5 +279,6 @@ early_cse :: proc(ctx: ^Pass_Context, m: ^ir.Module, f: ^ir.Function) -> (change
 	}
 	count(ctx, "expressions removed", exprs)
 	count(ctx, "loads removed", loads)
+	count(ctx, "instructions simplified", simplified)
 	return true
 }

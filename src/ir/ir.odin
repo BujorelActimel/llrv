@@ -118,6 +118,13 @@ ICMP_NAMES := [ICmp_Pred]string {
 	.Ule = "ule", .Sgt = "sgt", .Sge = "sge", .Slt = "slt", .Sle = "sle",
 }
 
+// The predicate with the operands exchanged: a P b == b SWAPPED_ICMP[P] a.
+@(rodata)
+SWAPPED_ICMP := [ICmp_Pred]ICmp_Pred {
+	.Eq = .Eq, .Ne = .Ne, .Ugt = .Ult, .Uge = .Ule, .Ult = .Ugt,
+	.Ule = .Uge, .Sgt = .Slt, .Sge = .Sle, .Slt = .Sgt, .Sle = .Sge,
+}
+
 FCmp_Pred :: enum u8 {
 	False, Oeq, Ogt, Oge, Olt, Ole, One, Ord, Ueq, Ugt, Uge, Ult, Ule, Une, Uno, True,
 }

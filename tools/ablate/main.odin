@@ -101,6 +101,9 @@ pipelines :: proc() -> []Pipeline {
 			append(&out, Pipeline{common.cat("llrv default +", c[0]), "on llrv", c[1], ""})
 		}
 		append(&out, Pipeline{"llrv default +gvn +jump-threading", "on llrv", "gvn,jump-threading", ""})
+		// what GVN's gain is made of: without any PRE, without load PRE
+		append(&out, Pipeline{"llrv default +gvn<no-pre>", "on llrv", "gvn<no-pre>", ""})
+		append(&out, Pipeline{"llrv default +gvn<no-load-pre>", "on llrv", "gvn<no-load-pre>", ""})
 		append(&out, Pipeline{"llrv default +default<O2>", "full", "default<O2>", ""})
 		return out[:]
 	}

@@ -63,6 +63,7 @@ middle-end (docs/passes.md):
   -pass-funcs=<list>    run function passes only on these functions
   -opt-bisect-limit=N   run only the first N pass applications, listing each
   -pass-stats           print runs, changes, time and counters per pass
+  -no-cse-simplify      early-cse without instruction simplification
 `
 
 Phase :: struct {
@@ -153,6 +154,7 @@ main :: proc() {
 		case "-no-retdup":       cg_opts.no_retdup = true
 		case "-no-thread":       cg_opts.no_thread = true
 		case "-no-const-divmul": cg_opts.no_const_divmul = true
+		case "-no-cse-simplify": opt.early_cse_simplify = false
 		case "-no-isel-dce":     cg_opts.no_isel_dce = true
 		case "-no-edge-eq":      cg_opts.no_edge_eq = true
 		case "-no-gep-fold":     cg_opts.no_gep_fold = true

@@ -1058,3 +1058,19 @@ Load average around each benchmark (other users of a shared board show up here):
 
 - Compile time of sqlite3.ll unchanged within noise (min of 5, 649 vs 650 ms with the three isel switches off; the M1 Pro was slower than usual during this run); the object is 0.16% smaller.
 - What remains of LICM's loss: `cl` now lives through the interpreter loop (handlers address through it directly) and loses its callee-saved register on function entry. That is register pressure from hoisting, which an llrv LICM can avoid by not hoisting address computations isel folds anyway.
+
+## 2026-12-19: instruction simplification in early-cse
+
+- What GVN's gain was made of (`ABLATE_BASE=llrv build/tools/ablate`, executed instructions, llrv's backend, before the change): + early-cse (LLVM's plain one) +1.0, + early-cse<memssa> +0.5, + gvn +0.7, + gvn<no-load-pre> +0.6, + newgvn +0.6. LLVM's early-cse removed 16k IR instructions (5.7%): 9.6k GEPs (7,947 with all indices zero), 1.5k phis, 1.2k compares, 2.5k casts, about 300 loads; that is InstSimplify, which LLVM's EarlyCSE runs on every instruction and llrv's did not.
+- `src/opt/simplify.odin`, run by early-cse before hashing. Then, on luaV_execute's per-jump path, LLVM still removed `and (lshr x, 7), 0x1ffffff` (25 bits survive the shift): a small known-bits rule was added.
+- Same study after the change:
+
+| pipeline | llrv's backend | gain | LLVM's backend | gain | IR insts |
+|---|---|---|---|---|---|
+| llrv default | **103.3%** | | 102.8% | | 267,796 |
+| + early-cse | 103.4% | +0.1 | 102.9% | +0.0 | 263,929 |
+| + gvn | 103.1% | -0.2 | 103.6% | +0.8 | 265,786 |
+
+  Before the change llrv default was 102.4% (279,340 IR instructions). Without the mask rule: 102.5%.
+- Compile time, sqlite3.ll: early-cse (both runs) 27.8 / 27.1 ms with simplification against 26.6 / 24.6 ms without; whole compile min of 5: 653 / 638 ms against 642 / 623 ms (M1 Pro, noisy today). Peak memory (`/usr/bin/time -l`): 113.2 MB with, 113.4 MB without.
+- Reading: GVN's gain with llrv's backend was the simplification. GVN itself (load PRE, non-local loads) adds nothing with llrv's backend, so it is not built (docs/decisions.md).

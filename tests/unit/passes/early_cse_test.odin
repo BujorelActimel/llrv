@@ -35,8 +35,11 @@ join:
 	// %y (commuted) and %z (dominated by %x) both become %x; %x keeps only
 	// the flags all three had: none
 	expect_has(t, out, "%4 = add i32 %0, %1")
-	expect_has(t, out, "phi i32 [ %4, %3 ], [ %4, %5 ]")
+	// the phi then has %x on both edges and simplifies to it
+	expect_not(t, out, "phi")
+	expect_has(t, out, "%7 = add i32 %4, %4")
 	testing.expect_value(t, counter(res.stats[0], "expressions removed"), 2)
+	testing.expect_value(t, counter(res.stats[0], "instructions simplified"), 1)
 }
 
 @(test)
