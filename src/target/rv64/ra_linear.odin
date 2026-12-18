@@ -15,15 +15,19 @@ package rv64
 //      inactive (in a hole) sets; when no register is free for the whole
 //      interval, the register whose conflicting intervals cost least is
 //      taken if they cost less than this one, else this one is spilled.
-//      Intervals are spilled whole (no splitting yet);
+//      Intervals are spilled whole, with one exception: an interval that
+//      crosses calls may take a caller-saved register when saving it before
+//      and reloading it after each call it crosses costs less (loop-weighted)
+//      than spilling it whole ("saved at calls", a split at the calls);
 //   5. rewrite: virtual operands become their registers; spilled ones are
 //      reloaded into / stored from scratch registers around each instruction,
 //      as in the naive allocator. Moves that became `mv r, r` disappear.
 //
 // Registers:
-//   - intervals that cross a call get only callee-saved registers (s0-s11,
+//   - intervals that cross a call get callee-saved registers (s0-s11,
 //     fs0-fs11), which are saved in the prologue and restored before each
-//     return;
+//     return; when none is free, a caller-saved register saved and restored
+//     around each call it crosses, if that is cheaper than spilling;
 //   - other intervals also get the caller-saved t3-t5 / ft3-ft11 and the
 //     argument registers a0-a7 / fa0-fa7. Isel uses argument registers
 //     only in short fixed sequences (incoming arguments at entry, argument
@@ -76,6 +80,8 @@ Interval :: struct {
 	n:     u32,
 	cross: bool, // a call lies strictly inside
 	cost:  f32,  // spill cost per position: loop-weighted uses and defs / length
+	weight:    f32, // loop-weighted uses and defs: what spilling it whole costs
+	call_cost: f32, // loop-weighted save + reload around each call it crosses
 }
 
 // Live sets: one bit per virtual register, `words` u64 per block.
@@ -95,6 +101,7 @@ Regalloc_Stats :: struct {
 	spilled:   int,
 	moves_removed: int,
 	coalesced: int,
+	saved_at_calls: int, // intervals in caller-saved registers, saved around their calls
 }
 
 regalloc_linear :: proc(f: ^MFunction, check: bool, coalesce := true) -> Regalloc_Stats {
@@ -184,6 +191,8 @@ regalloc_linear :: proc(f: ^MFunction, check: bool, coalesce := true) -> Regallo
 	opened.allocator = context.temp_allocator
 	calls: [dynamic]i32
 	calls.allocator = context.temp_allocator
+	call_w: [dynamic]f32 // loop weight of each call, parallel to calls
+	call_w.allocator = context.temp_allocator
 	for b := nb - 1; b >= 0; b -= 1 {
 		blk := f.blocks[b]
 		bs := i32(2 * blk.first)
@@ -225,6 +234,7 @@ regalloc_linear :: proc(f: ^MFunction, check: bool, coalesce := true) -> Regallo
 			}
 			if is_call(inst) {
 				append(&calls, i32(2 * i))
+				append(&call_w, w)
 			}
 		}
 		for v in opened {
@@ -236,6 +246,7 @@ regalloc_linear :: proc(f: ^MFunction, check: bool, coalesce := true) -> Regallo
 		clear(&opened)
 	}
 	slice.reverse(calls[:])
+	slice.reverse(call_w[:])
 	// group by register; ranges arrive in decreasing position order when
 	// block order matches instruction order (else sorted below)
 	first_of := make([]u32, nv + 1, context.temp_allocator)
@@ -389,10 +400,12 @@ regalloc_linear :: proc(f: ^MFunction, check: bool, coalesce := true) -> Regallo
 			// the value must survive a call at c if s <= c < e (a range can
 			// start at a call that begins its block)
 			k, _ := slice.binary_search(calls[:], r[0])
-			if k < len(calls) && calls[k] < r[1] {
+			for ; k < len(calls) && calls[k] < r[1]; k += 1 {
 				iv.cross = true
+				iv.call_cost += 2 * call_w[k]
 			}
 		}
+		iv.weight = weight[v]
 		iv.cost = weight[v] / f32(length)
 		if remat[v] {
 			iv.cost *= 0.5
@@ -543,6 +556,7 @@ regalloc_linear :: proc(f: ^MFunction, check: bool, coalesce := true) -> Regallo
 	}
 
 	saved: Reg_Set // callee-saved registers taken so far (the prologue saves them)
+	callsave := make([]bool, nv, context.temp_allocator) // saved and restored around each crossed call
 	for ci in 0 ..< u32(len(intervals)) {
 		it := &intervals[ci]
 		p := it.start
@@ -626,6 +640,19 @@ regalloc_linear :: proc(f: ^MFunction, check: bool, coalesce := true) -> Regallo
 				}
 			}
 		}
+		// A crossing interval with no callee-saved register free: a caller-
+		// saved one, saved and restored around each call it crosses, when
+		// that costs less than spilling it whole.
+		if reg == NO_REG && it.cross && it.call_cost < it.weight && !cheap[vidx(it.vreg)] {
+			for r in caller {
+				if int(r) not_in blocked && int(r) in allocatable && (len(fixed[r]) == 0 || !overlaps_any(fixed[r][:], rs)) {
+					reg = r
+					callsave[vidx(it.vreg)] = true
+					stats.saved_at_calls += 1
+					break
+				}
+			}
+		}
 		if reg == NO_REG {
 			// Spill: the register whose conflicting intervals cost least in
 			// total, if that is less than this interval's cost; else this one.
@@ -680,8 +707,14 @@ regalloc_linear :: proc(f: ^MFunction, check: bool, coalesce := true) -> Regallo
 		append(&active, ci)
 	}
 
+	// an evicted interval loses its call saving
+	for v in 0 ..< nv {
+		if assign[v] == NO_REG {
+			callsave[v] = false
+		}
+	}
 	if check {
-		check_allocation(f, assign, succ_list)
+		check_allocation(f, assign, succ_list, callsave)
 	}
 
 	// --- rewrite ---
@@ -754,6 +787,44 @@ regalloc_linear :: proc(f: ^MFunction, check: bool, coalesce := true) -> Regallo
 		}
 	}
 
+	// saved-at-calls intervals: per call instruction, the registers to store
+	// before it and reload after it (flat lists indexed by instruction), and
+	// a spill slot each
+	save_start := make([]u32, len(f.insts) + 1, context.temp_allocator)
+	save_regs: [dynamic][2]u32 // (register, slot) per entry
+	save_regs.allocator = context.temp_allocator
+	{
+		Save :: struct { inst: u32, reg: u32, slot: u32 }
+		list: [dynamic]Save
+		list.allocator = context.temp_allocator
+		for &iv in intervals {
+			v := vidx(iv.vreg)
+			if !callsave[v] {
+				continue
+			}
+			obj := new_frame_object(f, 8, 8)
+			f.frame[obj].spill = true
+			for r in ranges[iv.first:][:iv.n] {
+				k, _ := slice.binary_search(calls[:], r[0])
+				for ; k < len(calls) && calls[k] < r[1]; k += 1 {
+					append(&list, Save{u32(calls[k] / 2), u32(assign[v]), obj})
+				}
+			}
+		}
+		for x in list {
+			save_start[x.inst + 1] += 1
+		}
+		for i in 0 ..< len(f.insts) {
+			save_start[i + 1] += save_start[i]
+		}
+		resize(&save_regs, len(list))
+		fillp := make([]u32, len(f.insts), context.temp_allocator)
+		for x in list {
+			save_regs[save_start[x.inst] + fillp[x.inst]] = {x.reg, x.slot}
+			fillp[x.inst] += 1
+		}
+	}
+
 	out := make([dynamic]MInst, 0, len(f.insts) + 16)
 	blocks := make([dynamic]MBlock, 0, nb)
 	for b in 0 ..< nb {
@@ -763,8 +834,9 @@ regalloc_linear :: proc(f: ^MFunction, check: bool, coalesce := true) -> Regallo
 				save_restore(&out, r, save_slot[r], true)
 			}
 		}
-		for inst in block_insts(f, u32(b)) {
-			n := inst
+		bk := f.blocks[b]
+		for ii in bk.first ..< bk.first + bk.n {
+			n := f.insts[ii]
 			if n.pseudo == .Mv && is_virtual(n.rd) && n.rd == n.rs1 {
 				stats.moves_removed += 1 // coalesced copy
 				continue
@@ -812,10 +884,17 @@ regalloc_linear :: proc(f: ^MFunction, check: bool, coalesce := true) -> Regallo
 					n.rd = scratch(f, spilled_def, 2)
 				}
 			}
+			saves := save_regs[save_start[ii]:save_start[ii + 1]]
+			for x in saves {
+				save_restore(&out, int(x[0]), x[1], true) // before the call
+			}
 			if n.pseudo == .Mv && n.rd == n.rs1 {
 				stats.moves_removed += 1
 			} else {
 				append(&out, n)
+			}
+			for x in saves {
+				save_restore(&out, int(x[0]), x[1], false) // after it
 			}
 			if spilled_def != NO_REG {
 				op := Op.Fsd if reg_class(f, spilled_def) == .Fp else Op.Sd
@@ -837,7 +916,7 @@ regalloc_linear :: proc(f: ^MFunction, check: bool, coalesce := true) -> Regallo
 // Spilled virtual registers are always stored after their definition and
 // reloaded before each use, so they need no tracking.
 @(private)
-check_allocation :: proc(f: ^MFunction, assign: []Reg, succs: [][dynamic]u32) {
+check_allocation :: proc(f: ^MFunction, assign: []Reg, succs: [][dynamic]u32, callsave: []bool) {
 	nb := len(f.blocks)
 	TOP :: Reg(0xFFFF_FFFE) // block not reached yet
 	UNKNOWN :: NO_REG
@@ -851,7 +930,7 @@ check_allocation :: proc(f: ^MFunction, assign: []Reg, succs: [][dynamic]u32) {
 	for &r in entry[0] {
 		r = UNKNOWN
 	}
-	transfer :: proc(f: ^MFunction, b: int, st: ^State, assign: []Reg, report: bool) {
+	transfer :: proc(f: ^MFunction, b: int, st: ^State, assign: []Reg, callsave: []bool, report: bool) {
 		blk := f.blocks[b]
 		for i in blk.first ..< blk.first + blk.n {
 			inst := &f.insts[i]
@@ -868,6 +947,9 @@ check_allocation :: proc(f: ^MFunction, assign: []Reg, succs: [][dynamic]u32) {
 				}
 			}
 			for r in implicit_defs(f, inst) {
+				if is_virtual(st[r]) && callsave[st[r] - VREG_BASE] {
+					continue // saved before the call, reloaded after it
+				}
 				st[r] = UNKNOWN
 			}
 			if ops.def != NO_REG {
@@ -888,7 +970,7 @@ check_allocation :: proc(f: ^MFunction, assign: []Reg, succs: [][dynamic]u32) {
 				continue
 			}
 			st := entry[b]
-			transfer(f, b, &st, assign, false)
+			transfer(f, b, &st, assign, callsave, false)
 			for s in succs[b] {
 				dst := &entry[s]
 				for r in 0 ..< 64 {
@@ -906,7 +988,7 @@ check_allocation :: proc(f: ^MFunction, assign: []Reg, succs: [][dynamic]u32) {
 			continue // unreachable block
 		}
 		st := entry[b]
-		transfer(f, b, &st, assign, true)
+		transfer(f, b, &st, assign, callsave, true)
 	}
 }
 
@@ -951,6 +1033,16 @@ Range :: [2]i32
 
 // True if any range in `ranges` (sorted, disjoint) overlaps [s, e].
 @(private)
+// Does any range of rs overlap the sorted ranges?
+overlaps_any :: proc(ranges: []Range, rs: []Range) -> bool {
+	for x in rs {
+		if overlaps(ranges, x[0], x[1]) {
+			return true
+		}
+	}
+	return false
+}
+
 overlaps :: proc(ranges: []Range, s, e: i32) -> bool {
 	lo, hi := 0, len(ranges)
 	for lo < hi { // first range whose end >= s
