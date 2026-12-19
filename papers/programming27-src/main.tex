@@ -1,0 +1,161 @@
+% <Programming> 2027 Student Research Competition: extended abstract.
+% Rules (https://2027.programming-conference.org/track/programming-2027-SRC):
+% at most 800 words and 2 pages excluding references, PDF, acmart with the
+% sigconf option, 10pt. Deadline Jan 18, 2027 AoE, by email to
+% programming.src.utsc@utoronto.ca. Numbers: docs/measurements.md, report of
+% commit 6de3432 (2026-12-19), and the pass study entries of 2026-12-18/19.
+\documentclass[sigconf,10pt,nonacm]{acmart}
+\settopmatter{printacmref=false, printccs=false, printfolios=false}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+\usepackage{booktabs}
+
+\begin{document}
+
+\title{llrv: Compiling LLVM IR to RISC-V Ten Times Faster Than LLVM at -O1 Quality}
+
+\author{Mihai Bujor}
+\affiliation{%
+  \institution{Babe\c{s}-Bolyai University}
+  \city{Cluj-Napoca}
+  \country{Romania}}
+\email{TODO@stud.ubbcluj.ro}
+\authornote{Undergraduate student. Advisor: TODO advisor name.}
+
+\maketitle
+
+\section{Problem}
+
+Optimizing compilers are slow. \texttt{clang -O1} spends most of its time
+in LLVM's code generator, so turning middle-end passes off helps little
+(about 1.4$\times$ in a preliminary experiment on x86). Compilers built for
+speed, such as TPDE~\cite{tpde}, are an order of magnitude faster but
+produce -O0-quality code; Cranelift and QBE trade part of the quality for
+simplicity. We ask how a compiler must be built to keep -O1 code quality at
+a fraction of the compile time, and which optimizations it actually needs.
+
+\section{Approach}
+
+llrv is a standalone compiler, written in Odin, that reads textual LLVM IR
+as emitted by clang and writes RISC-V (RV64IMD, lp64d) ELF objects
+directly. It replaces both \texttt{opt} and \texttt{llc}.
+
+\paragraph{Design for speed.} Three rules account for the compile time.
+(1) \emph{Restrict the input}: a census of the corpus (Lua and SQLite)
+fixed the IR subset; constructs outside it are rejected with a precise
+error, so no pass needs a general case. (2) \emph{One compact IR}: LLVM's
+opcodes and semantics in flat arrays indexed by 32-bit values, parsed in a
+single pass into the form that the passes and instruction selection use;
+temporary memory is reset after every pass. (3) \emph{Single sweeps}:
+instruction selection directly from SSA without a selection DAG, folding
+compares into branches, constant offsets into addressing modes and dead
+instructions away; linear-scan register allocation on live intervals with
+holes~\cite{wimmer} and coalescing; then copy propagation, block layout,
+scheduling, and a direct encoder and ELF writer.
+
+\paragraph{Choosing the optimizations.} Every candidate pass is measured by
+its runtime gain against its compile-time cost. We also run each LLVM pass
+on llrv's own output and compile the result with \emph{both} code
+generators, which shows what a pass would still add and whether the gain
+survives in our backend. The selected pipeline has six passes: mem2reg
+after Braun et al.~\cite{braun}, early CSE with instruction simplification,
+inlining, global DCE, jump threading and CFG simplification.
+
+\section{Results}
+
+Outputs of Lua 5.4 and SQLite's \texttt{speedtest1} match those of
+\texttt{clang -O1}. Runtime is wall time on a SiFive P550 board, median
+over five code placements; compile time is measured on an Apple M1 Pro.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{semilogxaxis}[
+  width=\columnwidth, height=4.3cm,
+  xlabel={compile time of \texttt{sqlite3.ll} (ms)},
+  ylabel={speed vs.\ -O1 (\%)},
+  xmin=200, xmax=10000, ymin=40, ymax=110,
+  label style={font=\footnotesize}, tick label style={font=\footnotesize},
+  nodes near coords, point meta=explicit symbolic,
+  every node near coord/.append style={font=\scriptsize, anchor=west},
+  only marks, mark size=1.8pt]
+\addplot coordinates {
+  (940,50.4)  [clang -O0]
+  (5301,100.0)[clang -O1]
+  (6084,102.0)[-O2]
+  (2299,91.2) [LLVM codegen only]
+  (533,100.6) [\textbf{llrv}]
+};
+\end{semilogxaxis}
+\end{tikzpicture}
+\caption{Compile time against runtime speed (geomean of six benchmarks).
+``LLVM codegen only'': LLVM's mem2reg, then its code generator.}
+\end{figure}
+
+\paragraph{Compile time.} llrv compiles the 382k-line \texttt{sqlite3.ll}
+in 533\,ms, 9.9$\times$ faster than \texttt{clang -O1} (5.3\,s), with
+108\,MB peak memory instead of 356\,MB. Inside the process, parsing takes
+49\,ms, the six passes 199\,ms and code generation 211\,ms, of which
+register allocation is 116\,ms.
+
+\paragraph{Code quality.} Table~\ref{tab:speed} shows speed relative to
+\texttt{clang -O1}. llrv's code is as fast as -O1 overall (100.6\%) and
+close to -O2 (102.0\%). SQLite and Lua's string benchmark are the weakest
+cases and the target of further work.
+
+\begin{table}[h]
+\caption{Speed relative to \texttt{clang -O1} on the P550 (wall time).}
+\label{tab:speed}
+\footnotesize
+\begin{tabular}{lrrr}
+\toprule
+benchmark & clang -O0 & clang -O2 & llrv \\
+\midrule
+Lua bintree & 60.8\% & 103.7\% & 99.3\% \\
+Lua fib & 43.3\% & 101.7\% & 109.0\% \\
+Lua mandel & 46.2\% & 106.5\% & 115.7\% \\
+Lua sieve & 43.0\% & 100.6\% & 99.9\% \\
+Lua strings & 59.0\% & 97.2\% & 93.5\% \\
+SQLite speedtest1 & 53.0\% & 102.4\% & 88.2\% \\
+\midrule
+geomean & 50.4\% & 102.0\% & 100.6\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{What the pass selection showed.} Adding passes in the measured
+order moved llrv on the board from 91.7\% of -O1 (mem2reg only) to 97.4\%
+(inlining), 99.9\% (jump threading) and 100.6\%. Three findings, from
+executed-instruction counts, were not what we expected. First, a pass's
+value depends on the backend it feeds: LLVM's GVN on llrv's output gained
+2.5 points with LLVM's code generator but lost 3.2 with ours. Second, the
+loss came from three backend patterns, not from register pressure, and
+fixing them in instruction selection (dead code, constants on edges whose
+branch already proves them, address offsets folded into loads) turned GVN
+positive. Third, most of the remaining gain was instruction simplification,
+which is cheap; with it added to our early CSE, GVN no longer pays, so it
+was not built. Code placement alone moves single benchmarks by up to
+3.9 points, so we report medians over placements.
+
+\section{Conclusion}
+
+-O1 code quality does not require LLVM's compile time: a compiler of 17k
+lines reaches it at a tenth of the cost on RISC-V. Limitations: one target,
+an IR subset, two programs, and one out-of-order core; an in-order core
+(SiFive U74) and compile times on Linux are next.
+
+\begin{thebibliography}{9}
+% TODO verify the author list on arXiv before submitting
+\bibitem{tpde} T.~Schwarz, T.~Kamm, A.~Engelke.
+  \newblock TPDE: A Fast Adaptable Compiler Back-End Framework.
+  \newblock arXiv:2505.22610, 2025.
+\bibitem{braun} M.~Braun, S.~Buchwald, S.~Hack, R.~Lei{\ss}a, C.~Mallon, A.~Zwinkau.
+  \newblock Simple and Efficient Construction of Static Single Assignment Form.
+  \newblock In \emph{CC}, 2013.
+\bibitem{wimmer} C.~Wimmer, M.~Franz.
+  \newblock Linear Scan Register Allocation on SSA Form.
+  \newblock In \emph{CGO}, 2010.
+\end{thebibliography}
+
+\end{document}

@@ -1,2 +1,13 @@
 build/
 census/
+
+# LaTeX build output
+papers/**/*.aux
+papers/**/*.log
+papers/**/*.out
+papers/**/*.fls
+papers/**/*.fdb_latexmk
+papers/**/*.synctex.gz
+papers/**/*.bbl
+papers/**/*.blg
+papers/**/*.pdf

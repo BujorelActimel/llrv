@@ -1,0 +1,96 @@
+% CGO 2027 Student Research Competition: extended abstract.
+% Rules (https://2027.cgo.org/track/cgo-2027-student-research-competition):
+% at most 500 words, one page, SIGPLAN format (two columns, 10pt or larger),
+% figures allowed, student's and advisor's names. Deadline Jan 15, 2027 AoE,
+% https://cgo27src.hotcrp.com. Numbers: docs/measurements.md, report of
+% commit 6de3432 (2026-12-19).
+\documentclass[sigplan,10pt,nonacm]{acmart}
+\settopmatter{printacmref=false, printccs=false, printfolios=false}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+
+\begin{document}
+
+\title{llrv: Compiling LLVM IR to RISC-V Ten Times Faster Than LLVM at -O1 Quality}
+
+\author{Mihai Bujor}
+\affiliation{%
+  \institution{Babe\c{s}-Bolyai University}
+  \city{Cluj-Napoca}
+  \country{Romania}}
+\email{TODO@stud.ubbcluj.ro}
+\authornote{Undergraduate student. Advisor: TODO advisor name.}
+
+\maketitle
+
+\section{Problem}
+
+Optimizing compilers are slow: \texttt{clang -O1} spends most of its time
+in LLVM's code generator, and disabling middle-end passes speeds it up by
+only about 1.4$\times$ in a preliminary experiment (x86, Lua). Fast compilers such as TPDE reach
+order-of-magnitude speedups, but at -O0 code quality. We ask whether a
+compiler designed for speed from the start can keep -O1 quality.
+
+\section{Approach}
+
+llrv reads textual LLVM IR as emitted by clang and writes RISC-V (RV64IMD)
+ELF objects directly, replacing both \texttt{opt} and \texttt{llc}. Its
+design follows three rules. \emph{Restrict the input}: a census of the
+corpus fixes the IR subset; everything else is rejected loudly. \emph{One
+compact IR}: instructions in flat arrays indexed by 32-bit values, parsed
+in one pass, used unchanged by the passes and by instruction selection.
+\emph{Single sweeps}: instruction selection directly from SSA without a
+DAG, folding compares into branches and constant offsets into addressing
+modes; linear-scan register allocation with coalescing. The middle-end has
+six passes, each kept only after measuring its runtime gain against its
+compile-time cost: mem2reg (Braun et al.), early CSE with instruction
+simplification, inlining, global DCE, jump threading and CFG
+simplification.
+
+\section{Results}
+
+We compile Lua 5.4 and SQLite (\texttt{speedtest1}); outputs match
+\texttt{clang -O1}'s. Runtime is measured on a SiFive P550 board (median
+over five code placements); compile time on an Apple M1 Pro.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{semilogxaxis}[
+  width=\columnwidth, height=4.1cm,
+  xlabel={compile time of \texttt{sqlite3.ll} (ms)},
+  ylabel={speed vs.\ -O1 (\%)},
+  xmin=200, xmax=10000, ymin=40, ymax=110,
+  label style={font=\footnotesize}, tick label style={font=\footnotesize},
+  nodes near coords, point meta=explicit symbolic,
+  every node near coord/.append style={font=\scriptsize, anchor=west},
+  only marks, mark size=1.8pt]
+\addplot coordinates {
+  (940,50.4)  [clang -O0]
+  (5301,100.0)[clang -O1]
+  (6084,102.0)[-O2]
+  (2299,91.2) [LLVM codegen only]
+  (533,100.6) [\textbf{llrv}]
+};
+\end{semilogxaxis}
+\end{tikzpicture}
+\caption{Compile time against runtime speed (geomean of six benchmarks).}
+\end{figure}
+
+llrv compiles the 382k-line \texttt{sqlite3.ll} in 533\,ms, 9.9$\times$
+faster than \texttt{clang -O1}, with 108\,MB peak memory instead of
+356\,MB. Its code runs at 100.6\% of -O1's speed (-O2: 102.0\%), from
+88\% on \texttt{speedtest1} to 116\% on a Lua benchmark. Two findings
+shaped the pass selection: the value of an LLVM pass depends on the backend
+it feeds (on top of our pipeline, GVN gains 0.8 points of executed instructions
+with LLVM's code generator and none with ours), and backend patterns can replace middle-end work, such as folding
+address computations that loop-invariant code motion hoisted.
+
+\section{Conclusion}
+
+-O1 quality does not require LLVM's compile time: llrv shows it is reachable
+at a tenth of it on RISC-V, with a compiler of 17k lines. Next we measure
+an in-order core (SiFive U74).
+
+\end{document}
